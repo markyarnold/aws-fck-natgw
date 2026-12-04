@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Shared helpers for the fck-nat scripts. Sourced, not run.
 # Written for bash 3.2 (the macOS default) as well as newer versions.
+# shellcheck disable=SC2034 # variables here are used by the scripts that source this file
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEFAULT_DEPLOYMENT="${REPO_ROOT}/deployments/example"

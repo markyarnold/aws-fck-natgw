@@ -105,7 +105,7 @@ if [ -z "$routed" ]; then
 fi
 
 if [ -n "$SUBNET" ]; then
-  printf '%s\n' "$routed" | grep -qx "$SUBNET" \
+  grep -qx "$SUBNET" <<<"$routed" \
     || die "$SUBNET's route table does not send 0.0.0.0/0 to fck-nat ($ENI_ID). Routed subnets: $(printf '%s' "$routed" | tr '\n' ' ')"
 else
   # shellcheck disable=SC2046 # subnet IDs never contain spaces
@@ -192,7 +192,7 @@ deadline=$(( $(date +%s) + TIMEOUT_SECONDS ))
 while [ "$(date +%s)" -lt "$deadline" ]; do
   console="$(aws ec2 get-console-output --region "$REGION" --instance-id "$INSTANCE_ID" --latest \
     --query Output --output text 2>/dev/null || true)"
-  if printf '%s' "$console" | grep -q 'FCKNAT-TEST-END'; then
+  if grep -q 'FCKNAT-TEST-END' <<<"$console"; then
     result="$console"
     break
   fi
@@ -203,7 +203,10 @@ echo >&2
 
 [ -n "$result" ] || die "Timed out after ${TIMEOUT_SECONDS}s waiting for the test instance. Re-run with --keep and inspect: aws ec2 get-console-output --region $REGION --instance-id $INSTANCE_ID --latest --output text"
 
-field() { printf '%s' "$result" | tr -d '\r' | grep -m1 "FCKNAT-TEST-$1: " | sed "s/.*FCKNAT-TEST-$1: //" | tr -d '[:space:]' || true; }
+# Value after the first "FCKNAT-TEST-<key>: " marker in the console output.
+field() {
+  awk -v k="FCKNAT-TEST-$1: " 'index($0, k) { v = substr($0, index($0, k) + length(k)); gsub(/[[:space:]]/, "", v); print v; exit }' <<<"$result"
+}
 seen_ip="$(field IP)"
 https="$(field HTTPS)"
 dns="$(field DNS)"

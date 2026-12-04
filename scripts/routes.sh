@@ -56,6 +56,7 @@ done
 if [ "$FROM_HOOK" = "1" ]; then
   DEPLOYMENT="${TG_CTX_TERRAGRUNT_DIR:-$DEPLOYMENT}"
   # A failure here must not look like a failed apply: the infrastructure is up.
+  # shellcheck disable=SC2154 # rc is assigned inside the trap itself
   trap 'rc=$?; if [ $rc -ne 0 ]; then warn "Could not print route commands (exit $rc). Run: make routes D=${DEPLOYMENT#"$REPO_ROOT"/}"; fi; exit 0' EXIT
 fi
 DEPLOYMENT="$(cd "$DEPLOYMENT" 2>/dev/null && pwd)" || die "Deployment folder not found"
@@ -76,10 +77,10 @@ TABLE="$(classify_route_tables "$REGION" "$VPC_ID" "$ENI_ID" "$PUBLIC_SUBNET")"
 # Validate any explicitly selected route tables.
 if [ -n "$SELECTED" ]; then
   for rtb in $(printf '%s' "$SELECTED" | tr ',' ' '); do
-    printf '%s\n' "$TABLE" | cut -f1 | grep -qx "$rtb" || die "$rtb is not a route table in $VPC_ID ($REGION)"
+    grep -qx "$rtb" <<<"$(cut -f1 <<<"$TABLE")" || die "$rtb is not a route table in $VPC_ID ($REGION)"
   done
 fi
-is_selected() { printf ',%s,' "$SELECTED" | grep -q ",$1,"; }
+is_selected() { grep -q ",$1," <<<",$SELECTED,"; }
 
 ADD_CMDS=""      # commands to run
 UNDO_CMDS=""     # commands that reverse them
