@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+# Prints (and optionally runs) the AWS CLI commands that send a VPC's private
+# route tables' default route (0.0.0.0/0) to fck-nat, plus the commands that
+# undo it. Runs automatically after every `terragrunt apply`.
+set -euo pipefail
+# shellcheck source=scripts/lib.sh
+. "$(dirname "$0")/lib.sh"
+
+usage() {
+  cat <<EOF
+Usage: scripts/routes.sh [options]
+
+Finds the private route tables in the fck-nat VPC and prints the exact
+'aws ec2 create-route' / 'replace-route' commands to send 0.0.0.0/0 to the
+fck-nat ENI, followed by the commands that undo them. Changes nothing unless
+--apply is given.
+
+Options:
+  -d, --deployment DIR     Deployment folder (default: deployments/example)
+  -r, --route-tables IDS   Comma-separated route table IDs to use instead of
+                           auto-detection (e.g. rtb-aaa,rtb-bbb). Needed for
+                           tables whose default route goes to a transit
+                           gateway, VPN or appliance, which are skipped.
+      --remove             Print commands that take fck-nat back OUT of every
+                           route table that points at it (before destroy).
+      --apply              Run the commands. Asks first; saves an undo script
+                           in <deployment>/.fck-nat/ before changing anything.
+  -y, --yes                Do not ask for confirmation with --apply.
+      --outputs-file FILE  Read 'terraform output -json' from FILE (testing).
+  -h, --help               Show this help.
+EOF
+}
+
+DEPLOYMENT="$DEFAULT_DEPLOYMENT"
+SELECTED=""
+MODE="add"
+APPLY=0
+YES=0
+FROM_HOOK=0
+OUTPUTS_FILE=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -d|--deployment)   DEPLOYMENT="${2:?missing value for $1}"; shift 2 ;;
+    -r|--route-tables) SELECTED="${2:?missing value for $1}"; shift 2 ;;
+    --remove)          MODE="remove"; shift ;;
+    --apply)           APPLY=1; shift ;;
+    -y|--yes)          YES=1; shift ;;
+    --from-hook)       FROM_HOOK=1; shift ;;
+    --outputs-file)    OUTPUTS_FILE="${2:?missing value for $1}"; shift 2 ;;
+    -h|--help)         usage; exit 0 ;;
+    *)                 usage >&2; die "Unknown option: $1" ;;
+  esac
+done
+
+if [ "$FROM_HOOK" = "1" ]; then
+  DEPLOYMENT="${TG_CTX_TERRAGRUNT_DIR:-$DEPLOYMENT}"
+  # A failure here must not look like a failed apply: the infrastructure is up.
+  trap 'rc=$?; if [ $rc -ne 0 ]; then warn "Could not print route commands (exit $rc). Run: make routes D=${DEPLOYMENT#"$REPO_ROOT"/}"; fi; exit 0' EXIT
+fi
+DEPLOYMENT="$(cd "$DEPLOYMENT" 2>/dev/null && pwd)" || die "Deployment folder not found"
+
+require aws jq
+
+OUTPUTS="$(load_outputs "$DEPLOYMENT" "$FROM_HOOK" "$OUTPUTS_FILE")" || die "Could not read outputs. Has this deployment been applied?"
+REGION="$(out region)"
+VPC_ID="$(out vpc_id)"
+ENI_ID="$(out eni_id)"
+PUBLIC_SUBNET="$(out public_subnet_id)"
+EIP="$(out eip_public_ip)"
+NAT_AZ="$(out availability_zone)"
+[ -n "$ENI_ID" ] && [ -n "$VPC_ID" ] && [ -n "$REGION" ] || die "Outputs are missing. Has this deployment been applied?"
+
+TABLE="$(classify_route_tables "$REGION" "$VPC_ID" "$ENI_ID" "$PUBLIC_SUBNET")"
+
+# Validate any explicitly selected route tables.
+if [ -n "$SELECTED" ]; then
+  for rtb in $(printf '%s' "$SELECTED" | tr ',' ' '); do
+    printf '%s\n' "$TABLE" | cut -f1 | grep -qx "$rtb" || die "$rtb is not a route table in $VPC_ID ($REGION)"
+  done
+fi
+is_selected() { printf ',%s,' "$SELECTED" | grep -q ",$1,"; }
+
+ADD_CMDS=""      # commands to run
+UNDO_CMDS=""     # commands that reverse them
+SKIPPED=""       # human-readable notes
+NOOP=""          # already correct
+CROSS_AZ=""
+
+add_cmd()  { ADD_CMDS="${ADD_CMDS}# $1"$'\n'"$2"$'\n\n'; }
+add_undo() { UNDO_CMDS="${UNDO_CMDS}# $1"$'\n'"$2"$'\n\n'; }
+skip()     { SKIPPED="${SKIPPED}  - $1"$'\n'; }
+
+while IFS=$'\t' read -r rtb cat tgt main subs azs name; do
+  [ -n "$rtb" ] || continue
+  label="$rtb ($name)"
+  [ "$main" = "true" ] && label="$label [main]"
+  if [ "$subs" = "-" ]; then subs=""; azs=""; label="$label no subnets"; else label="$label subnets: $subs"; fi
+
+  if [ "$cat" = "self" ]; then
+    if [ "$tgt" = "${tgt#igw-}" ]; then
+      warn "fck-nat's own subnet ($PUBLIC_SUBNET, route table $rtb) does not send 0.0.0.0/0 to an internet gateway (it goes to '$tgt'). fck-nat must sit in a PUBLIC subnet or it cannot reach the internet."
+    fi
+    [ -z "$SELECTED" ] || ! is_selected "$rtb" || die "$rtb is fck-nat's own route table; pointing it at fck-nat would create a loop."
+    continue
+  fi
+
+  if [ "$MODE" = "remove" ]; then
+    if [ "$cat" = "done" ] && { [ -z "$SELECTED" ] || is_selected "$rtb"; }; then
+      add_cmd "$label" "aws ec2 delete-route --region $REGION --route-table-id $rtb --destination-cidr-block 0.0.0.0/0"
+      add_undo "$label" "aws ec2 create-route --region $REGION --route-table-id $rtb --destination-cidr-block 0.0.0.0/0 --network-interface-id $ENI_ID"
+    fi
+    continue
+  fi
+
+  if [ -n "$SELECTED" ]; then
+    is_selected "$rtb" || continue
+    [ "$cat" = "public" ] && die "$rtb sends 0.0.0.0/0 to an internet gateway (a public route table). Replacing it would cut off inbound internet access for: ${subs:-no subnets}. Refusing."
+    if [ "$cat" = "other" ]; then cat="replace"; fi
+  elif [ -z "$subs" ]; then
+    skip "$rtb ($name): not used by any subnet"
+    continue
+  fi
+
+  case "$cat" in
+    done)
+      NOOP="${NOOP}  - $label"$'\n' ;;
+    create)
+      add_cmd "$label" "aws ec2 create-route --region $REGION --route-table-id $rtb --destination-cidr-block 0.0.0.0/0 --network-interface-id $ENI_ID"
+      add_undo "$label" "aws ec2 delete-route --region $REGION --route-table-id $rtb --destination-cidr-block 0.0.0.0/0" ;;
+    replace)
+      add_cmd "$label (currently -> $tgt)" "aws ec2 replace-route --region $REGION --route-table-id $rtb --destination-cidr-block 0.0.0.0/0 --network-interface-id $ENI_ID"
+      add_undo "$label (back to $tgt)" "aws ec2 replace-route --region $REGION --route-table-id $rtb --destination-cidr-block 0.0.0.0/0 $(target_flag "$tgt") $tgt" ;;
+    blackhole)
+      add_cmd "$label (currently -> $tgt, which no longer exists)" "aws ec2 replace-route --region $REGION --route-table-id $rtb --destination-cidr-block 0.0.0.0/0 --network-interface-id $ENI_ID"
+      add_undo "$label (was a blackhole route to $tgt, so the route is removed)" "aws ec2 delete-route --region $REGION --route-table-id $rtb --destination-cidr-block 0.0.0.0/0" ;;
+    public)
+      skip "$rtb ($name): public, 0.0.0.0/0 -> $tgt" ;;
+    other)
+      skip "$rtb ($name): 0.0.0.0/0 -> $tgt (not a NAT gateway; pass --route-tables $rtb to switch it)" ;;
+  esac
+
+  if [ "$cat" = "create" ] || [ "$cat" = "replace" ] || [ "$cat" = "blackhole" ]; then
+    for az in $(printf '%s' "$azs" | tr ',' ' '); do
+      [ "$az" = "$NAT_AZ" ] || CROSS_AZ="${CROSS_AZ} $az"
+    done
+  fi
+done <<EOF
+$TABLE
+EOF
+
+# ---- Report --------------------------------------------------------------
+heading "fck-nat routing for $VPC_ID ($REGION)"
+printf '  Static ENI (route target): %s\n' "$ENI_ID"
+printf '  Public egress IP (EIP):    %s\n' "${EIP:-unknown}"
+printf '  fck-nat availability zone: %s\n' "${NAT_AZ:-unknown}"
+
+if [ -n "$NOOP" ]; then
+  heading "Already routed through fck-nat"
+  printf '%s' "$NOOP"
+fi
+if [ -n "$SKIPPED" ] && [ "$MODE" = "add" ]; then
+  heading "Left alone"
+  printf '%s' "$SKIPPED"
+fi
+
+if [ -z "$ADD_CMDS" ]; then
+  if [ "$MODE" = "remove" ]; then
+    heading "No route tables point at fck-nat. Nothing to remove."
+  else
+    heading "Nothing to do: no private route tables need a route to fck-nat."
+    [ -n "$NOOP" ] || echo "  If a route table was skipped above, name it with --route-tables rtb-..."
+  fi
+  exit 0
+fi
+
+if [ "$MODE" = "remove" ]; then
+  heading "Commands to take fck-nat out of the route tables"
+  echo "${C_DIM}# Private subnets lose internet access until you add another default route.${C_RESET}"
+else
+  heading "Commands to send private subnets through fck-nat"
+fi
+printf '%s' "$ADD_CMDS"
+heading "To undo"
+printf '%s' "$UNDO_CMDS"
+
+if [ -n "$CROSS_AZ" ] && [ "$MODE" = "add" ]; then
+  # shellcheck disable=SC2086 # AZ names never contain spaces
+  other_azs="$(printf '%s\n' $CROSS_AZ | sort -u | paste -sd, - | sed 's/,/, /g')"
+  echo "${C_DIM}Note: subnets in ${other_azs} use fck-nat in ${NAT_AZ} across AZs: \$0.01/GB each way, and they lose internet if ${NAT_AZ} has an outage.${C_RESET}"
+  echo
+fi
+
+if [ "$APPLY" != "1" ]; then
+  if [ "$MODE" = "remove" ]; then
+    echo "Run these yourself, or: make routes-remove D=${DEPLOYMENT#"$REPO_ROOT"/}"
+  else
+    echo "Run these yourself, or: make routes-apply D=${DEPLOYMENT#"$REPO_ROOT"/}   then test with: make test D=${DEPLOYMENT#"$REPO_ROOT"/}"
+  fi
+  exit 0
+fi
+
+# ---- Apply ---------------------------------------------------------------
+if [ "$YES" != "1" ]; then
+  confirm "Run the commands above in $REGION?" || die "Cancelled. Nothing changed."
+fi
+
+state_dir="$DEPLOYMENT/.fck-nat"
+mkdir -p "$state_dir"
+undo_file="$state_dir/undo-routes-$(date +%Y%m%d-%H%M%S).sh"
+{
+  echo "#!/usr/bin/env bash"
+  echo "# Undo for the route changes made on $(date -u +%Y-%m-%dT%H:%M:%SZ) in $VPC_ID ($REGION)."
+  echo "set -euo pipefail"
+  echo
+  printf '%s' "$UNDO_CMDS"
+} >"$undo_file"
+chmod +x "$undo_file"
+info "Undo script saved: ${undo_file#"$REPO_ROOT"/}"
+
+failed=0
+while IFS= read -r line; do
+  case "$line" in ''|'#'*) continue ;; esac
+  info "${line#aws ec2 }"
+  # Commands are built above from AWS IDs only; word-splitting is intended.
+  # shellcheck disable=SC2086
+  if ! $line --output text >/dev/null; then
+    failed=1
+    warn "Command failed: $line"
+  fi
+done <<EOF
+$ADD_CMDS
+EOF
+
+[ "$failed" = "0" ] || die "Some commands failed (see above). Undo with: $undo_file"
+info "${C_GREEN}Done.${C_RESET} Check egress with: make test D=${DEPLOYMENT#"$REPO_ROOT"/}"

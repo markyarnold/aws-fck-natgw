@@ -1,0 +1,15 @@
+# Terragrunt / Terraform working files
+.terragrunt-cache/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+
+# Undo scripts written by `make routes-apply` (keep them somewhere safe)
+.fck-nat/
+
+# Local tooling
+.DS_Store
+.ruv-swarm/
+.claude-flow/

@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Shared helpers for the fck-nat scripts. Sourced, not run.
+# Written for bash 3.2 (the macOS default) as well as newer versions.
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DEFAULT_DEPLOYMENT="${REPO_ROOT}/deployments/example"
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'; C_RED=$'\033[31m'; C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'; C_CYAN=$'\033[36m'; C_RESET=$'\033[0m'
+else
+  C_BOLD=""; C_DIM=""; C_RED=""; C_GREEN=""; C_YELLOW=""; C_CYAN=""; C_RESET=""
+fi
+
+info()    { printf '%s\n' "${C_CYAN}==>${C_RESET} $*" >&2; }
+warn()    { printf '%s\n' "${C_YELLOW}WARNING:${C_RESET} $*" >&2; }
+die()     { printf '%s\n' "${C_RED}ERROR:${C_RESET} $*" >&2; exit 1; }
+heading() { printf '\n%s\n' "${C_BOLD}$*${C_RESET}"; }
+
+require() {
+  local tool
+  for tool in "$@"; do
+    command -v "$tool" >/dev/null 2>&1 || die "'$tool' is required but not on PATH. See README.md#prerequisites."
+  done
+}
+
+# Prints the terraform output JSON for a deployment.
+#   load_outputs <deployment_dir> [from_hook] [outputs_file]
+# from_hook=1: we are inside Terragrunt's working directory (after_hook), so
+# call the OpenTofu/Terraform binary Terragrunt itself used.
+load_outputs() {
+  local dir="$1" from_hook="${2:-0}" file="${3:-}"
+  if [ -n "$file" ]; then
+    cat "$file"
+  elif [ "$from_hook" = "1" ]; then
+    "${TG_CTX_TF_PATH:-tofu}" output -json
+  else
+    require terragrunt
+    [ -f "${dir}/deployment.hcl" ] || die "No deployment.hcl in ${dir}"
+    (cd "$dir" && TG_LOG_LEVEL=error TG_NO_TIPS=true terragrunt output -json)
+  fi
+}
+
+# Reads one output value from the JSON held in $OUTPUTS.
+out() {
+  printf '%s' "$OUTPUTS" | jq -r --arg k "$1" '.[$k].value // empty'
+}
+
+# Classifies every route table in a VPC, one TSV line per table:
+#   rtb_id  category  current_target  main(true/false)  subnets(csv)  azs(csv)  name
+# Empty fields are "-" (bash's read collapses consecutive tabs).
+# category is one of:
+#   self     - route table of fck-nat's own public subnet: never touch it
+#   done     - 0.0.0.0/0 already points at the fck-nat ENI
+#   create   - no 0.0.0.0/0 route yet
+#   replace  - 0.0.0.0/0 goes to a NAT gateway
+#   blackhole- 0.0.0.0/0 points at something that no longer exists
+#   public   - 0.0.0.0/0 goes to an internet gateway (public subnets)
+#   other    - 0.0.0.0/0 goes elsewhere (transit gateway, VPN, peering, appliance...)
+#   classify_route_tables <region> <vpc_id> <eni_id> <public_subnet_id>
+classify_route_tables() {
+  local region="$1" vpc="$2" eni="$3" public_subnet="$4" rts subnets
+  rts="$(aws ec2 describe-route-tables --region "$region" \
+    --filters "Name=vpc-id,Values=${vpc}" --output json)" || die "describe-route-tables failed"
+  subnets="$(aws ec2 describe-subnets --region "$region" \
+    --filters "Name=vpc-id,Values=${vpc}" --output json)" || die "describe-subnets failed"
+
+  jq -r -n \
+    --argjson rts "$rts" --argjson subnets "$subnets" \
+    --arg eni "$eni" --arg pub "$public_subnet" '
+    def target:
+      .NatGatewayId // .TransitGatewayId // .VpcPeeringConnectionId // .GatewayId
+      // .NetworkInterfaceId // .InstanceId // .CarrierGatewayId // .LocalGatewayId
+      // .CoreNetworkArn // "unknown";
+
+    ($subnets.Subnets | map({key: .SubnetId, value: .AvailabilityZone}) | from_entries) as $az
+    | ([$rts.RouteTables[] | .Associations[]? | select(.SubnetId) | .SubnetId]) as $explicit
+    | (($az | keys) - $explicit) as $implicit
+    | $rts.RouteTables[]
+    | (any(.Associations[]?; .Main == true)) as $main
+    | ([.Associations[]? | select(.SubnetId) | .SubnetId] + (if $main then $implicit else [] end)) as $subs
+    | (first(.Routes[]? | select(.DestinationCidrBlock == "0.0.0.0/0")) // null) as $def
+    | (if $def == null then "-" else ($def | target) end) as $tgt
+    | (if ($subs | index($pub)) != null then "self"
+       elif $def == null then "create"
+       elif $def.NetworkInterfaceId == $eni then "done"
+       elif $def.State == "blackhole" then "blackhole"
+       elif ($tgt | startswith("igw-")) then "public"
+       elif ($tgt | startswith("nat-")) then "replace"
+       else "other" end) as $cat
+    | [ .RouteTableId, $cat, $tgt, ($main | tostring),
+        (if ($subs | length) == 0 then "-" else ($subs | join(",")) end),
+        (if ($subs | length) == 0 then "-" else ($subs | map($az[.] // "?") | unique | join(",")) end),
+        ((.Tags // []) | map(select(.Key == "Name") | .Value) | first // "-") ]
+    | @tsv'
+}
+
+# Maps a route target ID to the matching create-route/replace-route flag.
+target_flag() {
+  case "$1" in
+    nat-*)  echo "--nat-gateway-id" ;;
+    tgw-*)  echo "--transit-gateway-id" ;;
+    pcx-*)  echo "--vpc-peering-connection-id" ;;
+    eni-*)  echo "--network-interface-id" ;;
+    i-*)    echo "--instance-id" ;;
+    cagw-*) echo "--carrier-gateway-id" ;;
+    lgw-*)  echo "--local-gateway-id" ;;
+    arn:*)  echo "--core-network-arn" ;;
+    *)      echo "--gateway-id" ;; # igw-, vgw-, vpce-
+  esac
+}
+
+confirm() {
+  local answer
+  if [ ! -r /dev/tty ]; then
+    die "No terminal to ask for confirmation. Re-run with --yes to proceed without asking."
+  fi
+  printf '%s [y/N] ' "$1" >/dev/tty
+  read -r answer </dev/tty || answer=""
+  case "$answer" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}

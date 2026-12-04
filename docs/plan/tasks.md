@@ -1,0 +1,16 @@
+# Task list
+
+Status values: pending, in progress, built, verified, deferred, dropped. Dates are when the status was set.
+
+| # | Task | Size | Depends on | Done when | Status |
+|---|------|------|------------|-----------|--------|
+| 1 | Research fck-nat docs and the upstream `RaJiska/fck-nat/aws` module (v1.6.1) | S | - | Inputs, HA mode, EIP handling and IAM needs are known | verified 2026-12-04 |
+| 2 | Terraform wrapper module `modules/fck-nat` (EIP + upstream module + outputs) | M | 1 | `terraform validate` passes | verified offline 2026-12-04 |
+| 3 | Terragrunt root (`root.hcl`): S3 state per account/region, provider, after-apply hook | M | 2 | Config renders (`terragrunt render`) with a stub account ID | verified offline 2026-12-04 |
+| 4 | Example deployment (`deployments/example`) with a single file to edit | S | 3 | Copying the folder and editing `deployment.hcl` is all a user does | built 2026-12-04 |
+| 5 | `scripts/routes.sh`: print (and optionally run) route commands, with rollback | M | 2 | Prints create/replace/undo commands; hook and --apply paths work | verified against a mocked AWS CLI 2026-12-04 |
+| 6 | `scripts/test.sh`: launch a throwaway private instance and check its egress IP is the EIP | M | 5 | Pass, fail and no-routes paths behave; cleans up after itself | verified against a mocked AWS CLI 2026-12-04 |
+| 7 | Makefile wrapper (`make apply`, `make routes`, `make test`, ...) | S | 3-6 | `make help` lists every target; `make validate` passes | verified 2026-12-04 |
+| 8 | README and docs (architecture, testing, operations, cost) | M | 2-7 | A new user can deploy, route, test and roll back from the README alone | built 2026-12-04 |
+| 9 | First real deployment in an AWS account | M | 1-8 | `make test` passes in a real VPC | pending (needs an AWS session; not run by the build) |
+| 10 | Run shellcheck over `scripts/` | S | 5-6 | No warnings | pending (shellcheck not installed on the build machine) |
