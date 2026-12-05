@@ -58,15 +58,16 @@ You also need:
 make
 ```
 
-That's it. It asks a few questions, each with a sensible default you can accept with Enter:
+That's it. It asks a few questions; where there is a sensible answer it is shown in brackets and Enter accepts it. Anything that changes your network defaults to **no**.
 
-1. **AWS account**: shows who you are logged in as and asks to confirm (offers `aws sso login` if your session has expired).
+1. **AWS account**: shows who you are logged in as and asks to confirm (offers `aws sso login` if your SSO session has expired).
 2. **Region, VPC and public subnet**: picked from numbered lists of what is in your account. It pre-selects the VPC that has a NAT gateway and a public subnet in the same AZ as it, and shows what your private subnets use today.
 3. **Size**: `t3.micro` by default; `t4g.nano` is cheapest.
-4. **Deploy**: OpenTofu shows what it will create and asks you to type `yes` (about 2 minutes).
-5. **Switch the routes**: lists, in plain words, which private route tables will move from the NAT gateway to fck-nat, and asks. An undo script is saved before anything changes.
-6. **Test**: launches a throwaway instance in a private subnet and checks the internet sees it as your Elastic IP (about 3 minutes, under one cent).
-7. **Clean up**: if a NAT gateway is no longer used by any route table, offers to delete it (and, separately, release its Elastic IP). That is where the saving starts.
+4. **Name**: for the deployment folder, suggested from the VPC's name and the AZ (for example `main-vpc-a`).
+5. **Deploy**: OpenTofu shows what it will create and asks you to type `yes` (about 2 minutes). If it fails, `make` says why it most likely failed and offers to wait and try again.
+6. **Switch the routes**: lists, in plain words, which private route tables will move from the NAT gateway to fck-nat, and asks. An undo script is saved before anything changes.
+7. **Test**: launches a throwaway instance in a private subnet and checks the internet sees it as your Elastic IP (about 3 minutes, under one cent).
+8. **Clean up**: if a NAT gateway is no longer used by any route table, offers to delete it (and, separately, release its Elastic IP). That is where the saving starts.
 
 Run `make` again at any time for the menu:
 
@@ -87,6 +88,8 @@ prod-a: vpc-0abc in eu-west-2, t3.micro
    8) Back
 ```
 
+A deployment folder that exists but has no VPC chosen yet (for example one copied from the example by hand) appears as **Finish setting up <name>**; finishing it keeps any other settings you put in it.
+
 Each deployment's settings are saved in `deployments/<name>/deployment.hcl`. You never need to open it, but you can: the optional settings (Spot, CloudWatch agent, bringing your own Elastic IP, pinning the AMI...) are listed there, commented out, and described in [modules/fck-nat/variables.tf](modules/fck-nat/variables.tf).
 
 ## How routes are chosen
@@ -94,7 +97,7 @@ Each deployment's settings are saved in `deployments/<name>/deployment.hcl`. You
 Nothing in the Terraform stack changes your route tables; the route step does, and only after you say yes. For each route table in the VPC:
 
 - **Switched**: tables used by subnets whose `0.0.0.0/0` goes to a NAT gateway, goes nowhere yet, or is a blackhole.
-- **Left alone**: public tables (`0.0.0.0/0` to an internet gateway), the table of fck-nat's own subnet (that would be a loop), tables no subnet uses, and tables whose default route goes to a transit gateway, VPN, peering connection or appliance. To switch one of those, run `make routes-apply RT=rtb-...`.
+- **Left alone**: public tables (`0.0.0.0/0` to an internet gateway), the table of fck-nat's own subnet (that would be a loop), tables no subnet uses, and tables whose default route goes to a transit gateway, VPN, peering connection or appliance. To switch one of those, run `make routes-apply D=deployments/<name> RT=rtb-...`.
 
 Switching resets connections that were open at that moment, so do it in a quiet period. "Roll back a route change" in the menu puts every table back exactly as it was (for example, back to the NAT gateway, as long as you have not deleted it).
 
@@ -117,9 +120,13 @@ If partners allow-list the NAT gateway's public IP, move that Elastic IP to fck-
 
 Choose **Destroy fck-nat** in the menu. If any route table still points at fck-nat it first offers to roll those tables back (or remove the routes), because those subnets would otherwise lose internet access. An Elastic IP created by the stack is released; one supplied with `existing_eip_allocation_id` is kept. The S3 state bucket is kept for other deployments.
 
+## If something goes wrong
+
+[docs/operations.md](docs/operations.md#troubleshooting) has a troubleshooting table. The most common first-run problem is the deploy failing on the Auto Scaling group with "Authentication Failure. Launching EC2 instance failed": the instance was launched before AWS had finished setting up the IAM role created moments earlier. Accept `make`'s offer to try again (or choose **Deploy or update**).
+
 ## For scripts and CI
 
-Everything `make` does is also a plain target that never asks questions unless it is about to change route tables. `D` is the deployment folder.
+Everything `make` does is also a plain target. They take no input except a confirmation before changing route tables or infrastructure. `D` is the deployment folder.
 
 ```text
 make                          interactive set-up and menu
@@ -142,6 +149,7 @@ root.hcl                     shared Terragrunt config: S3 state, provider, after
 deployments/<name>/          one folder per fck-nat, written by `make`
   deployment.hcl             its settings
   terragrunt.hcl             includes root.hcl; never edited
+  .fck-nat/                  route undo scripts (git-ignored)
 deployments/example/         template for hand-made deployments
 modules/fck-nat/             Terraform: Elastic IP + the upstream fck-nat module
 scripts/fck-nat.sh           the interactive front end (`make`)
