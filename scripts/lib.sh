@@ -81,7 +81,7 @@ classify_route_tables() {
     | (any(.Associations[]?; .Main == true)) as $main
     | ([.Associations[]? | select(.SubnetId) | .SubnetId] + (if $main then $implicit else [] end)) as $subs
     | (first(.Routes[]? | select(.DestinationCidrBlock == "0.0.0.0/0")) // null) as $def
-    | (if $def == null then "-" else ($def | target) end) as $tgt
+    | (if $def == null then "-" else ($def | target | gsub("[^A-Za-z0-9:/._-]"; "?")) end) as $tgt
     | (if ($subs | index($pub)) != null then "self"
        elif $def == null then "create"
        elif $def.NetworkInterfaceId == $eni then "done"
@@ -92,7 +92,7 @@ classify_route_tables() {
     | [ .RouteTableId, $cat, $tgt, ($main | tostring),
         (if ($subs | length) == 0 then "-" else ($subs | join(",")) end),
         (if ($subs | length) == 0 then "-" else ($subs | map($az[.] // "?") | unique | join(",")) end),
-        ((.Tags // []) | map(select(.Key == "Name") | .Value) | first // "-") ]
+        ((.Tags // []) | map(select(.Key == "Name") | .Value | gsub("[[:cntrl:]]"; "?")) | first // "-") ]
     | @tsv'
 }
 

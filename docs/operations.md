@@ -85,6 +85,7 @@ With `use_cloudwatch_agent = true`, metrics appear in the `fck-nat` namespace, i
 |---|---|
 | `make apply` fails: "public_subnet_id ... is not in vpc_id" | The subnet belongs to another VPC. Check with `make discover`. |
 | `make apply` fails creating the state bucket | The session lacks S3 permissions, or the bucket name is taken in another account: set `FCKNAT_STATE_BUCKET=my-unique-name`. |
+| First deploy fails on the Auto Scaling group: "Authentication Failure. Launching EC2 instance failed" (or "capacity satisfied") | The instance launched before AWS had finished propagating the IAM role and instance profile created in the same apply. Deploy again a minute later (`make` offers to retry; the group is recreated). If it keeps failing, check the group's activity history in the EC2 console and that the account can launch instances in that region. |
 | `EntityAlreadyExists` for the IAM role | Another deployment already uses this `name` (IAM names are account-wide). Set a distinct `name` in `deployment.hcl`. |
 | Route script warns fck-nat's subnet has no internet gateway route | `public_subnet_id` is a private subnet. fck-nat must be in a public subnet. |
 | A route table is listed under "Left alone" | Its default route goes to a transit gateway, VPN, peering or appliance, or no subnet uses it. Name it with `RT=rtb-...` if it should use fck-nat. |

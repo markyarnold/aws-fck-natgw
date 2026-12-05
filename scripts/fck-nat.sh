@@ -168,7 +168,7 @@ setup_flow() {
 
   # One object per subnet: its VPC, AZ, where 0.0.0.0/0 goes, public or not.
   info_json="$(jq -n --argjson rts "$rts" --argjson subnets "$subnets" '
-    def name_of: ((.Tags // []) | map(select(.Key == "Name") | .Value) | first) // "-";
+    def name_of: ((.Tags // []) | map(select(.Key == "Name") | .Value | gsub("[[:cntrl:]]"; "?")) | first) // "-";
     $rts.RouteTables as $all
     | [ $subnets.Subnets[] as $s
         | ([$all[] | select(any(.Associations[]?; .SubnetId == $s.SubnetId))] | first) as $explicit
@@ -180,7 +180,7 @@ setup_flow() {
             name: ($s | name_of), target: $t, public: ($t | startswith("igw-")) } ]')"
 
   vpc_lines="$(jq -r -n --argjson vpcs "$vpcs" --argjson info "$info_json" --argjson nats "$nats" '
-    def name_of: ((.Tags // []) | map(select(.Key == "Name") | .Value) | first) // "-";
+    def name_of: ((.Tags // []) | map(select(.Key == "Name") | .Value | gsub("[[:cntrl:]]"; "?")) | first) // "-";
     $vpcs.Vpcs[] | . as $v
     | [$info[] | select(.vpc == $v.VpcId)] as $ss
     | [ $v.VpcId, $v.CidrBlock, ($v | name_of),
@@ -299,10 +299,15 @@ deploy() {
   heading "Deploying $name"
   echo "OpenTofu lists what it will create or change, then asks you to type 'yes'."
   echo
-  if ! (cd "$DEPLOY_ROOT/$name" && FCKNAT_SKIP_ROUTES_HOOK=1 terragrunt apply); then
+  while ! (cd "$DEPLOY_ROOT/$name" && FCKNAT_SKIP_ROUTES_HOOK=1 terragrunt apply); do
     warn "The deploy did not finish (see above)."
-    return 0
-  fi
+    printf '%s\n' \
+      "  'Authentication Failure' or 'capacity satisfied' on the Auto Scaling group on a first" \
+      "  deploy usually means AWS had not finished setting up the new IAM role when the" \
+      "  instance launched. Trying again a little later fixes it (the group is recreated)."
+    confirm_yes "Wait 30 seconds and try again?" || return 0
+    sleep 30
+  done
   load_deployment "$name" || return 0
   info "${C_GREEN}fck-nat is deployed.${C_RESET} Public IP for all outbound traffic: ${EIP}"
   routes_flow "$name" || return 0

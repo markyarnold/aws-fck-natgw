@@ -37,7 +37,7 @@ if [ -z "$VPC" ]; then
   aws ec2 describe-vpcs --region "$REGION" --output json | jq -r '
     ["VPC", "CIDR", "DEFAULT", "NAME"],
     (.Vpcs[] | [.VpcId, .CidrBlock, (.IsDefault | tostring),
-      ((.Tags // []) | map(select(.Key == "Name") | .Value) | first // "-")])
+      ((.Tags // []) | map(select(.Key == "Name") | .Value | gsub("[[:cntrl:]]"; "?")) | first // "-")])
     | @tsv' | column -t -s $'\t'
   echo
   echo "Next: make discover REGION=$REGION VPC=<vpc-id>"
@@ -60,7 +60,7 @@ jq -r -n --argjson rts "$rts" --argjson subnets "$subnets" '
     | [$s.SubnetId, $s.AvailabilityZone, ($s.CidrBlock // "-"),
        (if ($t | startswith("igw-")) then "PUBLIC" else "private" end),
        ($rt.RouteTableId // "-"), $t,
-       (($s.Tags // []) | map(select(.Key == "Name") | .Value) | first // "-")])
+       (($s.Tags // []) | map(select(.Key == "Name") | .Value | gsub("[[:cntrl:]]"; "?")) | first // "-")])
   | @tsv' | column -t -s $'\t'
 
 count="$(printf '%s' "$nats" | jq '.NatGateways | length')"
