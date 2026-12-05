@@ -118,7 +118,7 @@ If partners allow-list the NAT gateway's public IP, move that Elastic IP to fck-
 
 ## Removing fck-nat
 
-Choose **Destroy fck-nat** in the menu. If any route table still points at fck-nat it first offers to roll those tables back (or remove the routes), because those subnets would otherwise lose internet access. An Elastic IP created by the stack is released; one supplied with `existing_eip_allocation_id` is kept. The S3 state bucket is kept for other deployments.
+Choose **Destroy fck-nat** in the menu (or run `make destroy D=deployments/<name>`). It will not destroy while any route table still sends traffic to fck-nat: it first offers to put those tables back as they were (for example, back to your NAT gateway) or to remove the routes, and checks again afterwards. OpenTofu then lists everything it deletes and asks you to type `yes`. An Elastic IP created by the stack is released; one supplied with `existing_eip_allocation_id` is kept. The S3 state bucket is kept for other deployments. Details: [docs/operations.md](docs/operations.md#destroying).
 
 ## If something goes wrong
 

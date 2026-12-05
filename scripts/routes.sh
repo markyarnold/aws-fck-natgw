@@ -253,10 +253,22 @@ mkdir -p "$state_dir"
 undo_file="$state_dir/undo-routes-$(date +%Y%m%d-%H%M%S).sh"
 {
   echo "#!/usr/bin/env bash"
-  echo "# Undo for the route changes made on $(date -u +%Y-%m-%dT%H:%M:%SZ) in $VPC_ID ($REGION)."
-  echo "set -euo pipefail"
+  if [ "$MODE" = "remove" ]; then
+    echo "# Points $CHANGE_COUNT route table(s) at fck-nat again (they were taken off it on $(date -u '+%Y-%m-%d %H:%M UTC'))."
+    echo "# fck-nat-undo: re-add"
+  else
+    echo "# Puts $CHANGE_COUNT route table(s) back as they were before fck-nat (switched on $(date -u '+%Y-%m-%d %H:%M UTC'))."
+    echo "# fck-nat-undo: restore"
+  fi
+  echo "# VPC $VPC_ID ($REGION)"
+  echo "# Runs every command even if one fails, then exits non-zero if any did."
+  echo "set -uo pipefail"
+  echo "failed=0"
+  echo 'run() { "$@" --output text >/dev/null || { echo "FAILED: $*" >&2; failed=1; }; }'
   echo
-  printf '%s' "$UNDO_CMDS"
+  printf '%s' "$UNDO_CMDS" | sed 's/^aws /run aws /'
+  # shellcheck disable=SC2016 # written literally into the undo script
+  echo 'exit "$failed"'
 } >"$undo_file"
 chmod +x "$undo_file"
 info "Undo script saved: ${undo_file#"$REPO_ROOT"/}"

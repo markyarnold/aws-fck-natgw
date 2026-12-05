@@ -130,7 +130,7 @@ rel() { printf '%s' "${1#"$REPO_ROOT"/}"; }
 
 # load_deployment <name>: sets DIR, OUTPUTS, OUT_FILE, REGION, VPC_ID, ENI_ID,
 # PUBLIC_SUBNET, EIP. Returns 1 if the stack has not been deployed.
-load_deployment() {
+load_deployment() { # <name> [quiet]
   DIR="$DEPLOY_ROOT/$1"
   info "Reading $1's state"
   OUTPUTS="$(load_outputs "$DIR")" || OUTPUTS="{}"
@@ -140,7 +140,7 @@ load_deployment() {
   PUBLIC_SUBNET="$(out public_subnet_id)"
   EIP="$(out eip_public_ip)"
   if [ -z "$ENI_ID" ]; then
-    warn "$1 is not deployed yet. Choose 'Deploy or update' first."
+    [ "${2:-}" = "quiet" ] || warn "$1 is not deployed yet. Choose 'Deploy or update' first."
     return 1
   fi
   mkdir -p "$DIR/.fck-nat"
@@ -365,28 +365,54 @@ nat_cleanup() {
 }
 
 # Runs a saved undo script (newest first).
-rollback_flow() {
-  local dir="$DEPLOY_ROOT/$1/.fck-nat" files=() labels=() f i
+# undo_kind <file>: "restore" (back to before fck-nat) or "re-add" (back onto
+# fck-nat). Older scripts have no marker: a re-add script only creates routes
+# to a network interface.
+undo_kind() {
+  local kind
+  kind="$(sed -n 's/^# fck-nat-undo: //p' "$1" | head -n 1)"
+  if [ -z "$kind" ]; then
+    if grep -qv 'create-route.*--network-interface-id' <<<"$(grep -E '^(run )?aws' "$1")"; then kind=restore; else kind=re-add; fi
+  fi
+  printf '%s' "$kind"
+}
+
+has_undo() { # <name> <kind>
+  local f
+  for f in "$DEPLOY_ROOT/$1/.fck-nat"/undo-routes-*.sh; do
+    [ -f "$f" ] && [ "$(undo_kind "$f")" = "$2" ] && return 0
+  done
+  return 1
+}
+
+rollback_flow() { # <name> [restore]: only offer scripts of that kind
+  local dir="$DEPLOY_ROOT/$1/.fck-nat" only="${2:-}" files=() labels=() f i
   # Names carry a timestamp, so the glob is oldest first: walk it backwards.
   for f in "$dir"/undo-routes-*.sh; do
     [ -f "$f" ] || continue
+    [ -z "$only" ] || [ "$(undo_kind "$f")" = "$only" ] || continue
     files=("$f" ${files[@]+"${files[@]}"})
     labels=("$(sed -n '2s/^# //p' "$f")" ${labels[@]+"${labels[@]}"})
   done
   if [ "${#files[@]}" -eq 0 ]; then
-    info "No route changes to roll back for $1."
-    return 0
+    if [ -n "$only" ]; then
+      warn "There is no saved roll-back for switching $1's route tables to fck-nat (it was made elsewhere, or already used)."
+    else
+      info "No route changes to roll back for $1."
+    fi
+    return 1
   fi
   i="$(choose "Which change should be undone? (newest first)" 1 "${labels[@]}")" || return 0
   f="${files[$((i - 1))]}"
   heading "This will run"
-  grep '^aws' "$f" | sed 's/^/  /'
+  grep -E '^(run )?aws' "$f" | sed -E 's/^(run )?/  /'
   confirm "Run it?" || return 0
   if bash "$f"; then
     mv "$f" "$f.done"
     info "${C_GREEN}Rolled back.${C_RESET}"
   else
-    warn "Some commands failed (see above). If the NAT gateway it points at was deleted, add a new default route by hand."
+    warn "Some commands failed (see above), usually because the NAT gateway it points back to has been deleted."
+    return 1
   fi
 }
 
@@ -415,24 +441,59 @@ resize_flow() {
 
 destroy_flow() {
   local name="$1" n i
-  if load_deployment "$name"; then
+  heading "Destroy fck-nat in $name"
+
+  # 1. Nothing may still route through fck-nat, or those subnets are cut off.
+  if load_deployment "$name" quiet; then
     n="$(routed_count)"
-    if [ "$n" -gt 0 ]; then
-      i="$(choose "$n route table(s) still send traffic to fck-nat. Destroying it cuts those subnets off the internet." 1 \
-        "Roll them back first (to how they were before fck-nat)" \
-        "Remove the routes anyway" \
-        "Cancel")" || return 0
+    while [ "$n" -gt 0 ]; do
+      if has_undo "$name" restore; then
+        i="$(choose "$n route table(s) still send internet traffic to fck-nat. Destroying it now would cut those subnets off the internet." 1 \
+          "Put them back as they were before fck-nat (roll back)" \
+          "Remove the routes anyway (those subnets lose internet access)" \
+          "Cancel")" || return 0
+      else
+        warn "There is no saved roll-back for these route tables. To keep their internet access, give them another default route first (for example a NAT gateway)."
+        i="$(choose "$n route table(s) still send internet traffic to fck-nat. Destroying it now would cut those subnets off the internet." 2 \
+          "Remove the routes anyway (those subnets lose internet access)" \
+          "Cancel")" || return 0
+        i=$((i + 1)) # same numbering as the menu above
+      fi
       case "$i" in
-        1) rollback_flow "$name" ;;
-        2) "$REPO_ROOT/scripts/routes.sh" -d "$DIR" --outputs-file "$OUT_FILE" --remove --apply --yes || return 0 ;;
+        1) rollback_flow "$name" restore || true ;;
+        2) "$REPO_ROOT/scripts/routes.sh" -d "$DIR" --outputs-file "$OUT_FILE" --remove --apply --yes || true ;;
         *) return 0 ;;
       esac
+      n="$(routed_count)"
+      [ "$n" = "0" ] || warn "$n route table(s) still point at fck-nat."
+    done
+    info "No route table points at fck-nat."
+    printf '  It will delete the fck-nat instance, its Auto Scaling group, launch template, network
+'
+    printf '  interface, security group and IAM role, '
+    if [ "$(out eip_managed_here)" = "false" ]; then
+      printf 'and keep your own Elastic IP %s.
+' "$EIP"
+    else
+      printf 'and release its Elastic IP %s.
+' "$EIP"
     fi
+  else
+    echo "  No complete deployment found (it may have failed part-way). Anything it did create is deleted."
   fi
-  heading "Destroying fck-nat in $name"
-  echo "OpenTofu lists what it will delete, then asks you to type 'yes'."
-  (cd "$DEPLOY_ROOT/$name" && terragrunt destroy) || { warn "Destroy did not finish (see above)."; return 0; }
-  if confirm "Also delete the deployments/$name folder?"; then
+
+  # 2. Destroy.
+  echo "  OpenTofu lists everything it will delete, then asks you to type 'yes'."
+  echo
+  if ! (cd "$DEPLOY_ROOT/$name" && terragrunt destroy); then
+    warn "The destroy did not finish (see above). Choose 'Destroy fck-nat' again to retry; it carries on from where it stopped."
+    return 0
+  fi
+  rm -f "$DEPLOY_ROOT/$name/.fck-nat/outputs.json"
+  info "${C_GREEN}fck-nat in $name is destroyed.${C_RESET} The shared state bucket is kept for other deployments."
+
+  # 3. The folder holds the settings (to deploy again) and the roll-back scripts.
+  if confirm "Also delete the deployments/$name folder (settings and roll-back scripts)?"; then
     rm -rf "${DEPLOY_ROOT:?}/$name"
     info "Deleted deployments/$name"
   fi
@@ -498,5 +559,14 @@ main_menu() {
 }
 
 printf '%s\n' "${C_BOLD}fck-nat${C_RESET}: a cheap replacement for NAT gateways. Ctrl-C or q quits at any time."
-aws_session
-main_menu
+case "${1:-}" in
+  "")
+    aws_session
+    main_menu ;;
+  destroy) # make destroy D=deployments/<name>
+    target="$(basename "${2:?usage: fck-nat.sh destroy <deployment folder>}")"
+    [ -f "$DEPLOY_ROOT/$target/deployment.hcl" ] || die "No deployment at deployments/$target"
+    aws_session
+    destroy_flow "$target" ;;
+  *) die "Usage: scripts/fck-nat.sh [destroy <deployment folder>]" ;;
+esac

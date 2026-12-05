@@ -98,17 +98,19 @@ With `use_cloudwatch_agent = true`, metrics appear in the `fck-nat` namespace, i
 
 ## Destroying
 
-Choose **Destroy fck-nat** in the `make` menu. It first offers to roll back the route tables (or remove the routes), then destroys. From a script:
+Choose **Destroy fck-nat** in the `make` menu, or run `make destroy D=deployments/<name>` (the same steps). It:
 
-```bash
-make routes-remove D=deployments/<name>
-make destroy       D=deployments/<name>
-```
+1. **Checks the route tables.** If any still sends `0.0.0.0/0` to fck-nat, it will not destroy until none do. It offers to put them back as they were before fck-nat (the saved roll-back, for example back to your NAT gateway) or to remove the routes. If the roll-back fails, typically because that NAT gateway has since been deleted, it says so and asks again rather than carrying on. With no saved roll-back it only offers removal, and warns that those subnets lose internet access unless you give them another default route first.
+2. **Destroys** with OpenTofu, which lists everything and asks you to type `yes`: the instance, Auto Scaling group, launch template, network interface, security group, IAM role, policy and instance profile, and the Elastic IP if the stack created it. The Auto Scaling group goes first (its instance is terminated), so the network interface and Elastic IP are free to delete afterwards. A destroy that stops part-way can simply be run again.
+3. **Offers to delete the deployment folder** (its settings and roll-back scripts). Keep it to deploy the same thing again later.
 
-- Route tables that still point at the deleted ENI become blackholes: those subnets lose internet access until you add another default route.
+A deploy that failed part-way (for example on the Auto Scaling group) can be destroyed the same way; whatever it did create is removed.
+
+Without a terminal (CI), `make destroy` lists any routes still pointing at fck-nat and then runs `terragrunt destroy`; run `make routes-remove D=...` first.
+
 - An Elastic IP created by the stack is released. Keep it by using `existing_eip_allocation_id` instead.
 - The state bucket `fck-nat-tfstate-<account>-<region>` is kept. Delete it by hand once no deployments in that account and region remain.
 
 ## Undo scripts
 
-Every route change (from the menu, after `make apply`, or `make routes-apply` / `routes-remove`) first writes `deployments/<name>/.fck-nat/undo-routes-<timestamp>.sh`. Each one restores the previous default routes exactly (for example, back to the original NAT gateway). **Roll back a route change** in the menu lists them newest first and runs the one you pick. The folder is git-ignored; copy a script somewhere safe if you will need it later, because the NAT gateway it points back to must still exist for it to work.
+Every route change (from the menu, after `make apply`, or `make routes-apply` / `routes-remove`) first writes `deployments/<name>/.fck-nat/undo-routes-<timestamp>.sh`. Each one restores the previous default routes exactly (for example, back to the original NAT gateway). **Roll back a route change** in the menu lists them newest first and runs the one you pick. A script runs every command even if one fails and reports which failed; a fully successful one is renamed `.done` so it is not offered again. The folder is git-ignored; copy a script somewhere safe if you will need it later, because the NAT gateway it points back to must still exist for it to work.

@@ -63,11 +63,14 @@ routes-remove: ## Take fck-nat out of the route tables (asks first, saves an und
 test: ## End-to-end test from a throwaway private instance
 	@scripts/test.sh -d $(D)
 
-destroy: ## Remove fck-nat (check routes first: make routes-remove)
-	@scripts/routes.sh -d $(D) --remove || true
-	@echo
-	@echo "Any route table above still points at fck-nat. If you destroy now, its private subnets lose internet access."
-	$(TG) destroy
+destroy: ## Remove fck-nat: first rolls back or removes any route to it, then destroys
+	@if [ -t 0 ]; then \
+	  scripts/fck-nat.sh destroy $(D); \
+	else \
+	  scripts/routes.sh -d $(D) --remove || true; \
+	  echo "Any route table above still points at fck-nat. If you destroy now, its private subnets lose internet access."; \
+	  cd $(D) && terragrunt destroy; \
+	fi
 
 fmt: ## Format Terraform and HCL files
 	terraform fmt -recursive modules
