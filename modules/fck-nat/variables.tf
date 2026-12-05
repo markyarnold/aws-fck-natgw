@@ -6,6 +6,11 @@ variable "vpc_id" {
     condition     = can(regex("^vpc-[0-9a-f]+$", var.vpc_id))
     error_message = "vpc_id must look like vpc-0123456789abcdef0."
   }
+
+  validation {
+    condition     = var.vpc_id != "vpc-0123456789abcdef0"
+    error_message = "vpc_id is still the example placeholder. Set your VPC's ID in deployment.hcl (find it with: make discover REGION=<region>)."
+  }
 }
 
 variable "public_subnet_id" {
@@ -15,6 +20,11 @@ variable "public_subnet_id" {
   validation {
     condition     = can(regex("^subnet-[0-9a-f]+$", var.public_subnet_id))
     error_message = "public_subnet_id must look like subnet-0123456789abcdef0."
+  }
+
+  validation {
+    condition     = var.public_subnet_id != "subnet-0123456789abcdef0"
+    error_message = "public_subnet_id is still the example placeholder. Set a PUBLIC subnet's ID in deployment.hcl (find one with: make discover VPC=<vpc_id>)."
   }
 }
 
