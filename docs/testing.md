@@ -18,7 +18,7 @@ A first plan adds 9 resources (plus an SSM parameter with the CloudWatch agent):
 
 ## 3. Automated end-to-end test
 
-Run it after `make apply` and once the routes point at fck-nat (`make routes-apply`):
+`make` offers it straight after switching the routes, and the menu has **Test internet access through fck-nat**. From a script:
 
 ```bash
 make test D=deployments/<name>
@@ -105,8 +105,7 @@ Proves self-healing: terminate the instance and watch the Auto Scaling group rep
 
 ```bash
 aws ec2 terminate-instances --region eu-west-2 --instance-ids i-0nat
-# wait 2-3 minutes, then:
-make test D=deployments/<name>
+# then run `make` and choose Test (it waits for the replacement to come up)
 ```
 
 The new instance has a different ID but the same ENI and Elastic IP, and no route table changes are needed. Expect egress to be down for the 1-3 minutes in between.

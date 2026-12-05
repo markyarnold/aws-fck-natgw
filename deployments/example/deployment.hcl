@@ -1,6 +1,7 @@
 # ---------------------------------------------------------------------------
-# The only file you edit for a deployment. One folder = one VPC.
-# Create another with:  make new NAME=prod-eu-west-2
+# Template for a hand-made deployment. The easy way is to run `make`, which
+# writes deployments/<name>/deployment.hcl for you from what is in your account.
+# By hand: make new NAME=prod-eu-west-2, then edit that copy.
 # ---------------------------------------------------------------------------
 locals {
   # Region of the VPC.

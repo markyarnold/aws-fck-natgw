@@ -70,7 +70,7 @@ terraform {
   # the VPC's private route tables at fck-nat. Nothing is changed by the hook.
   after_hook "print_route_commands" {
     commands     = ["apply"]
-    execute      = ["${get_parent_terragrunt_dir()}/scripts/routes.sh", "--from-hook"]
+    execute      = ["${get_parent_terragrunt_dir()}/scripts/routes.sh", "--from-hook", "--ask"]
     run_on_error = false
   }
 }

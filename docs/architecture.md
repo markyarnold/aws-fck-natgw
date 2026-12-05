@@ -44,11 +44,11 @@ The fck-nat docs are explicit that this "high-availability mode" is self-healing
 
 The upstream module can write the routes itself (`update_route_tables`). This stack deliberately does not:
 
-- Cutting over from a NAT gateway is the one risky moment. A printed, reviewable command list with a saved undo script makes it deliberate and reversible.
+- Cutting over from a NAT gateway is the one risky moment. Showing the exact changes, making them only when you say yes, and saving an undo script first makes it deliberate and reversible.
 - Route tables usually belong to whoever manages the VPC (another stack, another team). Managing one route inside a table owned elsewhere causes drift fights.
 - `terraform destroy` would silently delete the default routes.
 
-`scripts/routes.sh` reads the deployment's outputs, inspects every route table in the VPC and generates `create-route` / `replace-route` commands only for private tables, plus their exact inverses.
+`scripts/routes.sh` reads the deployment's outputs, inspects every route table in the VPC and works out `create-route` / `replace-route` changes only for private tables, plus their exact inverses. `make` (and the hook after `make apply`) shows them in plain words and asks before running them.
 
 ## Account and region handling
 

@@ -25,6 +25,9 @@ Options:
                            route table that points at it (before destroy).
       --apply              Run the commands. Asks first; saves an undo script
                            in <deployment>/.fck-nat/ before changing anything.
+      --ask                Show the changes in plain words and ask whether to
+                           make them now (prints the commands instead when
+                           there is no terminal). Used after every apply.
   -y, --yes                Do not ask for confirmation with --apply.
       --outputs-file FILE  Read 'terraform output -json' from FILE (testing).
   -h, --help               Show this help.
@@ -35,6 +38,7 @@ DEPLOYMENT="$DEFAULT_DEPLOYMENT"
 SELECTED=""
 MODE="add"
 APPLY=0
+ASK=0
 YES=0
 FROM_HOOK=0
 OUTPUTS_FILE=""
@@ -45,6 +49,7 @@ while [ $# -gt 0 ]; do
     -r|--route-tables) SELECTED="${2:?missing value for $1}"; shift 2 ;;
     --remove)          MODE="remove"; shift ;;
     --apply)           APPLY=1; shift ;;
+    --ask)             ASK=1; shift ;;
     -y|--yes)          YES=1; shift ;;
     --from-hook)       FROM_HOOK=1; shift ;;
     --outputs-file)    OUTPUTS_FILE="${2:?missing value for $1}"; shift 2 ;;
@@ -54,6 +59,8 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$FROM_HOOK" = "1" ]; then
+  # The interactive front end (make) handles routes itself after apply.
+  [ "${FCKNAT_SKIP_ROUTES_HOOK:-0}" != "1" ] || exit 0
   DEPLOYMENT="${TG_CTX_TERRAGRUNT_DIR:-$DEPLOYMENT}"
   # A failure here must not look like a failed apply: the infrastructure is up.
   # shellcheck disable=SC2154 # rc is assigned inside the trap itself
@@ -62,6 +69,8 @@ fi
 DEPLOYMENT="$(cd "$DEPLOYMENT" 2>/dev/null && pwd)" || die "Deployment folder not found"
 
 require aws jq
+# Without a terminal there is nobody to ask: print the commands instead.
+if [ "$ASK" = "1" ] && ! have_tty; then ASK=0; fi
 
 OUTPUTS="$(load_outputs "$DEPLOYMENT" "$FROM_HOOK" "$OUTPUTS_FILE")" || die "Could not read outputs. Has this deployment been applied?"
 REGION="$(out region)"
@@ -83,6 +92,8 @@ fi
 is_selected() { grep -q ",$1," <<<",$SELECTED,"; }
 
 ADD_CMDS=""      # commands to run
+CHANGES=""       # the same changes in plain words
+CHANGE_COUNT=0
 UNDO_CMDS=""     # commands that reverse them
 SKIPPED=""       # human-readable notes
 NOOP=""          # already correct
@@ -91,6 +102,7 @@ CROSS_AZ=""
 add_cmd()  { ADD_CMDS="${ADD_CMDS}# $1"$'\n'"$2"$'\n\n'; }
 add_undo() { UNDO_CMDS="${UNDO_CMDS}# $1"$'\n'"$2"$'\n\n'; }
 skip()     { SKIPPED="${SKIPPED}  - $1"$'\n'; }
+change()   { CHANGES="${CHANGES}  - $1"$'\n'; CHANGE_COUNT=$((CHANGE_COUNT + 1)); }
 
 while IFS=$'\t' read -r rtb cat tgt main subs azs name; do
   [ -n "$rtb" ] || continue
@@ -109,6 +121,7 @@ while IFS=$'\t' read -r rtb cat tgt main subs azs name; do
   if [ "$MODE" = "remove" ]; then
     if [ "$cat" = "done" ] && { [ -z "$SELECTED" ] || is_selected "$rtb"; }; then
       add_cmd "$label" "aws ec2 delete-route --region $REGION --route-table-id $rtb --destination-cidr-block 0.0.0.0/0"
+      change "$label: remove the route to fck-nat (no internet access afterwards)"
       add_undo "$label" "aws ec2 create-route --region $REGION --route-table-id $rtb --destination-cidr-block 0.0.0.0/0 --network-interface-id $ENI_ID"
     fi
     continue
@@ -128,12 +141,15 @@ while IFS=$'\t' read -r rtb cat tgt main subs azs name; do
       NOOP="${NOOP}  - $label"$'\n' ;;
     create)
       add_cmd "$label" "aws ec2 create-route --region $REGION --route-table-id $rtb --destination-cidr-block 0.0.0.0/0 --network-interface-id $ENI_ID"
+      change "$label: no internet route today -> fck-nat"
       add_undo "$label" "aws ec2 delete-route --region $REGION --route-table-id $rtb --destination-cidr-block 0.0.0.0/0" ;;
     replace)
       add_cmd "$label (currently -> $tgt)" "aws ec2 replace-route --region $REGION --route-table-id $rtb --destination-cidr-block 0.0.0.0/0 --network-interface-id $ENI_ID"
+      change "$label: $tgt -> fck-nat"
       add_undo "$label (back to $tgt)" "aws ec2 replace-route --region $REGION --route-table-id $rtb --destination-cidr-block 0.0.0.0/0 $(target_flag "$tgt") $tgt" ;;
     blackhole)
       add_cmd "$label (currently -> $tgt, which no longer exists)" "aws ec2 replace-route --region $REGION --route-table-id $rtb --destination-cidr-block 0.0.0.0/0 --network-interface-id $ENI_ID"
+      change "$label: broken route to $tgt -> fck-nat"
       add_undo "$label (was a blackhole route to $tgt, so the route is removed)" "aws ec2 delete-route --region $REGION --route-table-id $rtb --destination-cidr-block 0.0.0.0/0" ;;
     public)
       skip "$rtb ($name): public, 0.0.0.0/0 -> $tgt" ;;
@@ -175,21 +191,47 @@ if [ -z "$ADD_CMDS" ]; then
   exit 0
 fi
 
-if [ "$MODE" = "remove" ]; then
-  heading "Commands to take fck-nat out of the route tables"
-  echo "${C_DIM}# Private subnets lose internet access until you add another default route.${C_RESET}"
+if [ "$ASK" = "1" ]; then
+  if [ "$MODE" = "remove" ]; then
+    heading "To take fck-nat out of the route tables"
+  else
+    heading "To send private subnets through fck-nat"
+  fi
+  printf '%s' "$CHANGES"
+  echo "${C_DIM}  An undo script is saved before anything changes.${C_RESET}"
 else
-  heading "Commands to send private subnets through fck-nat"
+  if [ "$MODE" = "remove" ]; then
+    heading "Commands to take fck-nat out of the route tables"
+    echo "${C_DIM}# Private subnets lose internet access until you add another default route.${C_RESET}"
+  else
+    heading "Commands to send private subnets through fck-nat"
+  fi
+  printf '%s' "$ADD_CMDS"
+  heading "To undo"
+  printf '%s' "$UNDO_CMDS"
 fi
-printf '%s' "$ADD_CMDS"
-heading "To undo"
-printf '%s' "$UNDO_CMDS"
 
 if [ -n "$CROSS_AZ" ] && [ "$MODE" = "add" ]; then
   # shellcheck disable=SC2086 # AZ names never contain spaces
   other_azs="$(printf '%s\n' $CROSS_AZ | sort -u | paste -sd, - | sed 's/,/, /g')"
   echo "${C_DIM}Note: subnets in ${other_azs} use fck-nat in ${NAT_AZ} across AZs: \$0.01/GB each way, and they lose internet if ${NAT_AZ} has an outage.${C_RESET}"
   echo
+fi
+
+if [ "$ASK" = "1" ] && [ "$APPLY" != "1" ]; then
+  plural="route table"; [ "$CHANGE_COUNT" = "1" ] || plural="route tables"
+  if [ "$MODE" = "remove" ]; then
+    question="Take fck-nat out of $CHANGE_COUNT $plural now?"
+  else
+    question="Switch $CHANGE_COUNT $plural to fck-nat now?"
+  fi
+  if confirm "$question"; then
+    APPLY=1
+    YES=1
+  else
+    echo "Nothing changed. Run 'make' again whenever you are ready."
+    exit 0
+  fi
 fi
 
 if [ "$APPLY" != "1" ]; then
@@ -234,4 +276,20 @@ $ADD_CMDS
 EOF
 
 [ "$failed" = "0" ] || die "Some commands failed (see above). Undo with: $undo_file"
-info "${C_GREEN}Done.${C_RESET} Check egress with: make test D=${DEPLOYMENT#"$REPO_ROOT"/}"
+if [ "$MODE" = "remove" ]; then
+  info "${C_GREEN}Done.${C_RESET}"
+  exit 0
+fi
+info "${C_GREEN}Done.${C_RESET} Private subnets now use fck-nat."
+
+# After an apply, offer the end-to-end test straight away.
+if [ "$ASK" = "1" ] && [ "$FROM_HOOK" = "1" ]; then
+  if confirm_yes "Test it now? (launches a t3.micro for ~3 minutes, under \$0.01)"; then
+    outputs_tmp="$(mktemp)"
+    printf '%s' "$OUTPUTS" >"$outputs_tmp"
+    "$REPO_ROOT/scripts/test.sh" -d "$DEPLOYMENT" --outputs-file "$outputs_tmp" || true
+    rm -f "$outputs_tmp"
+  fi
+else
+  [ "$ASK" = "1" ] || echo "Check egress with: make test D=${DEPLOYMENT#"$REPO_ROOT"/}"
+fi

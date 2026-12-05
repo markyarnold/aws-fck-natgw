@@ -120,3 +120,64 @@ confirm() {
   read -r answer </dev/tty || answer=""
   case "$answer" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
 }
+
+# ---- Interactive prompts ---------------------------------------------------
+# All prompts read from and write to the terminal, so they work inside
+# $(...) and inside Terragrunt hooks.
+
+# True when a terminal is available to ask questions on.
+have_tty() { { true </dev/tty; } 2>/dev/null; }
+
+# ask "Question" [default]: prints the answer (the default on Enter).
+ask() {
+  local answer
+  if [ -n "${2:-}" ]; then
+    printf '%s [%s]: ' "$1" "$2" >/dev/tty
+  else
+    printf '%s: ' "$1" >/dev/tty
+  fi
+  IFS= read -r answer </dev/tty || answer=""
+  printf '%s' "${answer:-${2:-}}"
+}
+
+# confirm_yes "Question": like confirm, but Enter means yes.
+confirm_yes() {
+  local answer
+  printf '%s [Y/n] ' "$1" >/dev/tty
+  read -r answer </dev/tty || answer=""
+  case "$answer" in n|N|no|NO) return 1 ;; *) return 0 ;; esac
+}
+
+# choose "Title" <default number or ""> "option 1" "option 2" ...
+# Prints the chosen number. Returns 1 if the user types q.
+choose() {
+  local title="$1" def="$2" n i answer opt
+  shift 2
+  n=$#
+  printf '\n%s\n' "${C_BOLD}${title}${C_RESET}" >/dev/tty
+  i=1
+  for opt in "$@"; do
+    printf '  %s%2d)%s %s\n' "$C_CYAN" "$i" "$C_RESET" "$opt" >/dev/tty
+    i=$((i + 1))
+  done
+  while :; do
+    if [ -n "$def" ]; then
+      printf 'Choose 1-%d [%s]: ' "$n" "$def" >/dev/tty
+    else
+      printf 'Choose 1-%d: ' "$n" >/dev/tty
+    fi
+    read -r answer </dev/tty || return 1
+    answer="${answer:-$def}"
+    case "$answer" in
+      q|Q|quit|exit) return 1 ;;
+      ''|*[!0-9]*) ;;
+      *) if [ "$answer" -ge 1 ] && [ "$answer" -le "$n" ]; then echo "$answer"; return 0; fi ;;
+    esac
+    printf 'Type a number from 1 to %d (q to quit).\n' "$n" >/dev/tty
+  done
+}
+
+# Reads a quoted string setting from a deployment.hcl: hcl_value <file> <key>
+hcl_value() {
+  sed -n "s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$1" | head -n 1
+}

@@ -23,7 +23,7 @@ Rules of thumb:
 - **Spot** (`use_spot_instances = true`) cuts the instance cost by roughly 60-70%. AWS can reclaim it; the Auto Scaling group replaces it after a 1-3 minute gap.
 - **CloudWatch agent** (`use_cloudwatch_agent = true`) publishes network metrics for about $17/month in custom metrics, which can exceed the instance cost.
 
-Change the size by editing `instance_type` and running `make apply`. The launch template updates; the running instance keeps its old type until it is replaced (see [upgrades](#upgrading-the-ami-or-instance-type)).
+Change the size with **Change the instance size** in the `make` menu. It updates the launch template and then offers to replace the running instance (1-3 minutes without egress); until it is replaced the instance keeps its old type.
 
 ## Permissions
 
@@ -45,15 +45,9 @@ One fck-nat lives in one AZ. Subnets in other AZs can use it (the route script n
 - cross-AZ traffic costs $0.01/GB each way, and
 - if that AZ has an outage, every private subnet loses internet access.
 
-For AZ independence, run one fck-nat per AZ, each in its own deployment folder with a public subnet in that AZ. The default resource names include the AZ, so they never collide:
+For AZ independence, run one fck-nat per AZ: run `make`, choose **Set up fck-nat for a VPC** once per AZ, and pick a public subnet in a different AZ each time (the suggested names end in the AZ letter, and the resource names include the AZ, so they never collide). Answer **no** when it offers to switch the routes, then send each AZ's private route tables to its own fck-nat:
 
 ```bash
-make new NAME=prod-a    # public_subnet_id = a public subnet in AZ a
-make new NAME=prod-b    # public_subnet_id = a public subnet in AZ b
-make apply D=deployments/prod-a
-make apply D=deployments/prod-b
-
-# Send each AZ's private route tables to its own fck-nat
 make routes-apply D=deployments/prod-a RT=rtb-private-a
 make routes-apply D=deployments/prod-b RT=rtb-private-b
 ```
@@ -103,8 +97,10 @@ With `use_cloudwatch_agent = true`, metrics appear in the `fck-nat` namespace, i
 
 ## Destroying
 
+Choose **Destroy fck-nat** in the `make` menu. It first offers to roll back the route tables (or remove the routes), then destroys. From a script:
+
 ```bash
-make routes-remove D=deployments/<name>   # or run the saved undo script to go back to a NAT gateway
+make routes-remove D=deployments/<name>
 make destroy       D=deployments/<name>
 ```
 
@@ -114,4 +110,4 @@ make destroy       D=deployments/<name>
 
 ## Undo scripts
 
-`make routes-apply` and `make routes-remove` write `deployments/<name>/.fck-nat/undo-routes-<timestamp>.sh` before changing anything. Each one restores the previous default routes exactly (for example, back to the original NAT gateway). The folder is git-ignored; copy a script somewhere safe if you will need it later, because the NAT gateway it points back to must still exist for it to work.
+Every route change (from the menu, after `make apply`, or `make routes-apply` / `routes-remove`) first writes `deployments/<name>/.fck-nat/undo-routes-<timestamp>.sh`. Each one restores the previous default routes exactly (for example, back to the original NAT gateway). **Roll back a route change** in the menu lists them newest first and runs the one you pick. The folder is git-ignored; copy a script somewhere safe if you will need it later, because the NAT gateway it points back to must still exist for it to work.

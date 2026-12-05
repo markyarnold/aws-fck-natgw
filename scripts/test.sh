@@ -16,6 +16,8 @@ Usage: scripts/test.sh [options]
                           subnet whose route table already points at fck-nat,
                           preferring fck-nat's own AZ)
       --instance-type T   Test instance type, x86 (default: t3.micro)
+      --wait SECONDS      How long to wait for a freshly started fck-nat
+                          to attach its ENI and Elastic IP (default: 240)
       --keep              Do not terminate the test instance (debugging);
                           it still terminates itself after 20 minutes
       --outputs-file FILE Read 'terraform output -json' from FILE (testing)
@@ -34,12 +36,14 @@ TEST_TYPE="t3.micro"
 KEEP=0
 OUTPUTS_FILE=""
 TIMEOUT_SECONDS=480
+BOOT_WAIT=240
 
 while [ $# -gt 0 ]; do
   case "$1" in
     -d|--deployment)  DEPLOYMENT="${2:?missing value for $1}"; shift 2 ;;
     -s|--subnet)      SUBNET="${2:?missing value for $1}"; shift 2 ;;
     --instance-type)  TEST_TYPE="${2:?missing value for $1}"; shift 2 ;;
+    --wait)           BOOT_WAIT="${2:?missing value for $1}"; shift 2 ;;
     --keep)           KEEP=1; shift ;;
     --outputs-file)   OUTPUTS_FILE="${2:?missing value for $1}"; shift 2 ;;
     -h|--help)        usage; exit 0 ;;
@@ -72,8 +76,22 @@ check() { # check <0 pass | 1 fail> <message>
 # ---- 1. fck-nat health -----------------------------------------------------
 heading "1/3  fck-nat health ($VPC_ID, $REGION)"
 
-eni_json="$(aws ec2 describe-network-interfaces --region "$REGION" --network-interface-ids "$ENI_ID" --output json)"
-nat_instance="$(printf '%s' "$eni_json" | jq -r '.NetworkInterfaces[0].Attachment.InstanceId // empty')"
+# A new instance needs 1-2 minutes to boot and attach the ENI and Elastic IP.
+boot_deadline=$(( $(date +%s) + BOOT_WAIT ))
+waited=0
+while :; do
+  eni_json="$(aws ec2 describe-network-interfaces --region "$REGION" --network-interface-ids "$ENI_ID" --output json)"
+  nat_instance="$(printf '%s' "$eni_json" | jq -r '.NetworkInterfaces[0].Attachment.InstanceId // empty')"
+  eip_json="$(aws ec2 describe-addresses --region "$REGION" --allocation-ids "$EIP_ALLOC" --output json)"
+  eip_instance="$(printf '%s' "$eip_json" | jq -r '.Addresses[0].InstanceId // empty')"
+  if [ -n "$nat_instance" ] && [ "$eip_instance" = "$nat_instance" ]; then break; fi
+  [ "$(date +%s)" -lt "$boot_deadline" ] || break
+  [ "$waited" = "1" ] || printf '%s' "${C_DIM}  Waiting for fck-nat to finish starting (up to ${BOOT_WAIT}s)${C_RESET}" >&2
+  waited=1
+  printf '.' >&2
+  sleep 10
+done
+[ "$waited" = "0" ] || echo >&2
 eni_status="$(printf '%s' "$eni_json" | jq -r '.NetworkInterfaces[0].Status')"
 sdc="$(printf '%s' "$eni_json" | jq -r '.NetworkInterfaces[0].SourceDestCheck')"
 check "$(ok [ -n "$nat_instance" ])" "Static ENI $ENI_ID is attached to an instance (${nat_instance:-none}, status $eni_status)"
@@ -85,8 +103,6 @@ if [ -n "$nat_instance" ]; then
   check "$(ok [ "$inst_state" = "running" ])" "fck-nat instance $nat_instance is running ($inst_state)"
 fi
 
-eip_json="$(aws ec2 describe-addresses --region "$REGION" --allocation-ids "$EIP_ALLOC" --output json)"
-eip_instance="$(printf '%s' "$eip_json" | jq -r '.Addresses[0].InstanceId // empty')"
 check "$(ok [ -n "$eip_instance" -a "$eip_instance" = "$nat_instance" ])" "Elastic IP $EIP is associated with the fck-nat instance (${eip_instance:-not associated})"
 
 if [ "$problems" -gt 0 ]; then
@@ -101,7 +117,7 @@ TABLE="$(classify_route_tables "$REGION" "$VPC_ID" "$ENI_ID" "$PUBLIC_SUBNET")"
 routed="$(printf '%s\n' "$TABLE" | awk -F'\t' '$2 == "done" && $5 != "-" { print $5 }' | tr ',' '\n' | sed '/^$/d')"
 
 if [ -z "$routed" ]; then
-  die "No route table sends 0.0.0.0/0 to fck-nat yet. Add the routes first: make routes D=${DEPLOYMENT#"$REPO_ROOT"/}"
+  die "No private subnet uses fck-nat yet. Run 'make' and choose to switch the routes first."
 fi
 
 if [ -n "$SUBNET" ]; then

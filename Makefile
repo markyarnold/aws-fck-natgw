@@ -1,7 +1,8 @@
-# fck-nat on AWS with Terragrunt. Run `make` for help.
+# fck-nat on AWS with Terragrunt.
 #
-# D is the deployment folder (default: deployments/example):
-#   make apply D=deployments/prod-eu-west-2
+#   make          Interactive: set up, deploy, switch routes, test, clean up.
+#   make help     The individual targets, for scripts and CI. D is the
+#                 deployment folder: make apply D=deployments/prod
 
 D        ?= deployments/example
 REGION   ?= $(or $(AWS_REGION),$(AWS_DEFAULT_REGION))
@@ -14,13 +15,16 @@ export TG_NO_TIPS ?= true
 
 TG := cd $(D) && terragrunt
 
-.DEFAULT_GOAL := help
-.PHONY: help new discover check init plan apply output routes routes-apply routes-remove test destroy fmt validate
+.DEFAULT_GOAL := start
+.PHONY: start help new discover check init plan apply output routes routes-apply routes-remove test destroy fmt validate
+
+start: ## Interactive set-up and management (the easy way; same as plain `make`)
+	@scripts/fck-nat.sh
 
 help: ## Show this help
 	@printf "Usage: make <target> [D=deployments/<name>]\n\n"
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z_-]+:.*## / {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
-	@printf "\nTypical first run:\n  make discover REGION=eu-west-2\n  make new NAME=my-vpc\n  (edit deployments/my-vpc/deployment.hcl)\n  make apply D=deployments/my-vpc\n  make routes-apply D=deployments/my-vpc\n  make test D=deployments/my-vpc\n"
+	@printf "\nThe easy way: run plain 'make' and answer the questions.\n"
 
 new: ## Create deployments/NAME from the example (NAME=...)
 	@test -n "$(NAME)" || (echo "Usage: make new NAME=prod-eu-west-2" && exit 1)
@@ -41,7 +45,7 @@ init: ## terragrunt init (creates the state bucket if needed)
 plan: ## Show what would change
 	$(TG) plan
 
-apply: ## Deploy or update fck-nat, then print the route commands
+apply: ## Deploy or update fck-nat, then offer to switch the routes
 	$(TG) apply
 
 output: ## Show the deployment's outputs (EIP, ENI, ...)
