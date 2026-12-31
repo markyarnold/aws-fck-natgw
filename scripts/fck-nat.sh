@@ -303,8 +303,9 @@ deploy() {
     warn "The deploy did not finish (see above)."
     printf '%s\n' \
       "  'Authentication Failure' or 'capacity satisfied' on the Auto Scaling group on a first" \
-      "  deploy usually means AWS had not finished setting up the new IAM role when the" \
-      "  instance launched. Trying again a little later fixes it (the group is recreated)."
+      "  deploy usually means AWS had not finished setting up a new IAM role (Auto Scaling's" \
+      "  own, or fck-nat's) when the instance launched. Trying again a little later fixes it" \
+      "  (the group is recreated)."
     confirm_yes "Wait 30 seconds and try again?" || return 0
     sleep 30
   done

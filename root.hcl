@@ -66,6 +66,14 @@ generate "provider" {
 terraform {
   source = "${get_parent_terragrunt_dir()}/modules//fck-nat"
 
+  # The first Auto Scaling group in an account fails to launch its instance
+  # unless Auto Scaling's own service role already exists. Create it if missing.
+  before_hook "autoscaling_role" {
+    commands = ["apply"]
+    execute  = ["${get_parent_terragrunt_dir()}/scripts/autoscaling-role.sh", local.aws_region]
+    if       = try(local.deployment.ha_mode, true)
+  }
+
   # After every successful apply, offer to point the VPC's private route tables
   # at fck-nat. Changes nothing unless you say yes; without a terminal it only
   # prints the AWS CLI commands. The interactive `make` skips it and asks itself.

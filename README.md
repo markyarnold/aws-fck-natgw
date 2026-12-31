@@ -137,7 +137,7 @@ Choose **Destroy fck-nat** in the menu (or run `make destroy D=deployments/<name
 
 ## If something goes wrong
 
-[docs/operations.md](docs/operations.md#troubleshooting) has a troubleshooting table. The most common first-run problem is the deploy failing on the Auto Scaling group with "Authentication Failure. Launching EC2 instance failed": the instance was launched before AWS had finished setting up the IAM role created moments earlier. Accept `make`'s offer to try again (or choose **Deploy or update**).
+[docs/operations.md](docs/operations.md#troubleshooting) has a troubleshooting table. The most common first-run problem is the deploy failing on the Auto Scaling group with "Authentication Failure. Launching EC2 instance failed": the instance was launched before AWS had finished setting up an IAM role created moments earlier. It mostly affects accounts that have never used Auto Scaling, so `make` offers to create Auto Scaling's service role first. If it still happens, accept `make`'s offer to try again (or choose **Deploy or update**).
 
 ## For scripts and CI
 
@@ -176,7 +176,7 @@ Plain Terragrunt works too: `cd deployments/<name> && terragrunt apply --backend
 
 ```text
 Makefile                     `make` and the individual targets
-root.hcl                     shared Terragrunt config: S3 state, provider, after-apply hook
+root.hcl                     shared Terragrunt config: S3 state, provider, apply hooks
 deployments/<name>/          one folder per fck-nat, written by `make`
   deployment.hcl             its settings
   terragrunt.hcl             includes root.hcl; never edited
@@ -186,6 +186,7 @@ modules/fck-nat/             Terraform: Elastic IP + the upstream fck-nat module
 scripts/fck-nat.sh           the interactive front end (`make`)
 scripts/routes.sh            shows / runs / undoes the route table changes
 scripts/test.sh              end-to-end egress test
+scripts/autoscaling-role.sh  creates Auto Scaling's service role if the account lacks it
 scripts/discover.sh          lists VPCs, subnets and NAT gateways
 scripts/lib.sh               helpers shared by the scripts
 docs/                        architecture, testing, operations, task list

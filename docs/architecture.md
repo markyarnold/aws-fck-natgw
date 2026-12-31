@@ -14,6 +14,7 @@ Instances in private subnets have no public IP. To reach the internet (package u
 | IAM role, policy, instance profile | same | Lets the instance attach the static ENI and associate the Elastic IP (scoped by `Name` tag and allocation ID), and connect to Session Manager |
 | Launch template | same | Latest fck-nat AMI for the instance's architecture, encrypted gp3 root volume, IMDSv2 required, user data writing `/etc/fck-nat.conf` |
 | Auto Scaling group | same | Exactly one instance (`min = max = desired = 1`) in the public subnet. With `ha_mode = false` it is a plain EC2 instance instead, which nothing replaces if it fails. |
+| Service role (shared) | `AWSServiceRoleForAutoScaling` | Auto Scaling's standard role, one per account. Created before the first apply only if the account does not have it; never deleted by this stack. |
 | S3 bucket (shared) | `fck-nat-tfstate-<account>-<region>` | Terraform state with native S3 locking. Created once per account and region by Terragrunt; versioned, encrypted, TLS-only and with public access blocked. |
 
 The infrastructure comes from the upstream module [`RaJiska/fck-nat/aws`](https://registry.terraform.io/modules/RaJiska/fck-nat/aws), the official Terraform module for fck-nat, pinned to 1.6.1. It is maintained by Doriann Corlouër (RaJiska); fck-nat itself is by Andrew Guenther. [`modules/fck-nat`](../modules/fck-nat) wraps it to add the Elastic IP, an account-safe default name, a VPC/subnet consistency check and the outputs the scripts use.
