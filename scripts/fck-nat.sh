@@ -243,8 +243,8 @@ setup_flow() {
   i="$(choose "How big?" 2 \
     "t4g.nano     Arm, ~32 Mbps sustained,  ~\$3/month   (cheapest)" \
     "t3.micro     x86, ~64 Mbps sustained,  ~\$7.60/month" \
-    "c6gn.medium  Arm, ~1.6 Gbps sustained, ~\$33/month  (heavy traffic)" \
-    "c7gn.medium  Arm, ~3.1 Gbps sustained, ~\$48/month  (heavier traffic)")" || return 0
+    "c6gn.medium  Arm, ~1.6 Gbps sustained, ~\$32/month  (heavy traffic)" \
+    "c7gn.medium  Arm, ~3.1 Gbps sustained, ~\$46/month  (heavier traffic)")" || return 0
   case "$i" in 1) type=t4g.nano ;; 2) type=t3.micro ;; 3) type=c6gn.medium ;; *) type=c7gn.medium ;; esac
 
   # Folder name for this deployment.
@@ -421,15 +421,15 @@ resize_flow() {
   i="$(choose "New size (now: $(hcl_value "$f" instance_type))" "" \
     "t4g.nano     Arm, ~32 Mbps sustained,  ~\$3/month" \
     "t3.micro     x86, ~64 Mbps sustained,  ~\$7.60/month" \
-    "c6gn.medium  Arm, ~1.6 Gbps sustained, ~\$33/month" \
-    "c7gn.medium  Arm, ~3.1 Gbps sustained, ~\$48/month")" || return 0
+    "c6gn.medium  Arm, ~1.6 Gbps sustained, ~\$32/month" \
+    "c7gn.medium  Arm, ~3.1 Gbps sustained, ~\$46/month")" || return 0
   case "$i" in 1) type=t4g.nano ;; 2) type=t3.micro ;; 3) type=c6gn.medium ;; *) type=c7gn.medium ;; esac
   set_hcl_value "$f" instance_type "$type"
   heading "Applying the new size"
   (cd "$DEPLOY_ROOT/$name" && FCKNAT_SKIP_ROUTES_HOOK=1 terragrunt apply) || { warn "The apply did not finish (see above)."; return 0; }
   load_deployment "$name" || return 0
   echo "The running instance keeps its old size until it is replaced."
-  if confirm "Replace it now? Private subnets lose internet access for 1-3 minutes."; then
+  if confirm "Replace it now? Private subnets lose internet access for a few minutes."; then
     if aws autoscaling start-instance-refresh --region "$REGION" --auto-scaling-group-name "$(out name)" \
       --preferences MinHealthyPercentage=0 --output text >/dev/null; then
       info "Replacing the instance. Choose 'Test' in a few minutes to check it."

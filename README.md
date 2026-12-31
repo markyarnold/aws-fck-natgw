@@ -2,6 +2,8 @@
 
 Replace an AWS NAT Gateway with [fck-nat](https://fck-nat.dev/stable/): a small EC2 instance running a purpose-built NAT AMI. Same job, a fraction of the price.
 
+fck-nat is the work of [Andrew Guenther](https://github.com/AndrewGuenther/fck-nat). This repository only wraps it in Terragrunt and some interactive tooling; see [Credits](#credits).
+
 | Monthly cost, us-east-1, 1 TB of NAT traffic | NAT Gateway | fck-nat (t3.micro) |
 |---|---|---|
 | Hourly charge | $32.85 | $7.59 |
@@ -9,7 +11,9 @@ Replace an AWS NAT Gateway with [fck-nat](https://fck-nat.dev/stable/): a small 
 | Root volume (8 GB gp3) | - | $0.64 |
 | **Total** | **~$79** | **~$8** |
 
-Both also pay the normal public IPv4 charge (~$3.65/month) and internet data-transfer-out rates. The saving grows with traffic, because fck-nat has no per-GB processing fee. See [docs/operations.md](docs/operations.md#cost-and-sizing) for sizing.
+Both also pay the normal public IPv4 charge (~$3.65/month) and internet data-transfer-out rates. The saving grows with traffic, because fck-nat has no per-GB processing fee. Prices are on-demand, checked on 31 December 2026. See [docs/operations.md](docs/operations.md#cost-and-sizing) for sizing.
+
+The trade-off: it is one instance that you run. If it fails, a replacement starts by itself, but private subnets have no internet access for a few minutes. It also tops out at 5 Gbps. If you need more than that, or cannot tolerate a gap, keep the NAT Gateway.
 
 ## What you get
 
@@ -18,7 +22,7 @@ Both also pay the normal public IPv4 charge (~$3.65/month) and internet data-tra
 - **Self-healing**: the instance runs in a one-instance Auto Scaling group. A replacement picks up the same private network interface (ENI) and Elastic IP, so route tables never change.
 - **One command, no files to edit**: `make` lists the VPCs and subnets in your account to pick from, deploys, switches your private route tables (after you say yes, with an undo saved), tests egress and offers to delete the NAT gateway it replaced.
 - **An end-to-end test** that proves a private subnet really leaves through the Elastic IP.
-- **No account details in the repo**: it uses whatever AWS session you are logged in with. State goes to an S3 bucket named after that account and region, created on first run.
+- **No credentials or account IDs in the repo**: it uses whatever AWS session you are logged in with. State goes to an S3 bucket named after that account and region, created on first run. The deployment folders `make` writes do contain your VPC and subnet IDs, and are not git-ignored: think before committing them to a public fork.
 
 ```mermaid
 flowchart LR
@@ -42,9 +46,9 @@ More detail: [docs/architecture.md](docs/architecture.md).
 | Tool | Version | Install (macOS) |
 |---|---|---|
 | Terragrunt | 1.x (tested with 1.1.0) | `brew install terragrunt` |
-| OpenTofu **or** Terraform | 1.10 or newer | `brew install opentofu` (Terragrunt uses `tofu` by default; to use Terraform, `export TG_TF_PATH=terraform`) |
+| OpenTofu **or** Terraform | 1.10 or newer | `brew install opentofu` (Terragrunt uses `tofu` by default; to use Terraform, `export TG_TF_PATH=terraform`). `make fmt` and `make validate` always call `terraform`. |
 | AWS CLI | v2 | `brew install awscli` |
-| jq, make, bash | any | `brew install jq` (make and bash ship with macOS) |
+| jq, make, bash | any | `brew install jq` (bash ships with macOS; make comes with the Xcode Command Line Tools, `xcode-select --install`) |
 
 You also need:
 
@@ -61,7 +65,7 @@ make
 That's it. It asks a few questions; where there is a sensible answer it is shown in brackets and Enter accepts it. Anything that changes your network defaults to **no**.
 
 1. **AWS account**: shows who you are logged in as and asks to confirm (offers `aws sso login` if your SSO session has expired).
-2. **Region, VPC and public subnet**: picked from numbered lists of what is in your account. It pre-selects the VPC that has a NAT gateway and a public subnet in the same AZ as it, and shows what your private subnets use today.
+2. **Region, VPC and public subnet**: Enter accepts your configured region, or type another. The VPC and subnet are picked from numbered lists of what is in your account. It pre-selects the VPC that has a NAT gateway and a public subnet in the same AZ as it, and shows what your private subnets use today.
 3. **Size**: `t3.micro` by default; `t4g.nano` is cheapest.
 4. **Name**: for the deployment folder, suggested from the VPC's name and the AZ (for example `main-vpc-a`).
 5. **Deploy**: OpenTofu shows what it will create and asks you to type `yes` (about 2 minutes). If it fails, `make` says why it most likely failed and offers to wait and try again.
@@ -72,12 +76,14 @@ That's it. It asks a few questions; where there is a sensible answer it is shown
 Run `make` again at any time for the menu:
 
 ```text
-What would you like to do?
+What would you like to do? (q quits)
    1) Set up fck-nat for a VPC
    2) Manage prod-a (vpc-0abc, eu-west-2)
    3) Quit
 
 prod-a: vpc-0abc in eu-west-2, t3.micro
+
+What would you like to do?
    1) Deploy or update
    2) Check routes / switch private subnets to fck-nat
    3) Test internet access through fck-nat
@@ -97,9 +103,11 @@ Each deployment's settings are saved in `deployments/<name>/deployment.hcl`. You
 Nothing in the Terraform stack changes your route tables; the route step does, and only after you say yes. For each route table in the VPC:
 
 - **Switched**: tables used by subnets whose `0.0.0.0/0` goes to a NAT gateway, goes nowhere yet, or is a blackhole.
-- **Left alone**: public tables (`0.0.0.0/0` to an internet gateway), the table of fck-nat's own subnet (that would be a loop), tables no subnet uses, and tables whose default route goes to a transit gateway, VPN, peering connection or appliance. To switch one of those, run `make routes-apply D=deployments/<name> RT=rtb-...`.
+- **Left alone**: public tables (`0.0.0.0/0` to an internet gateway), the table of fck-nat's own subnet (that would be a loop), tables no subnet uses, and tables whose default route goes to a transit gateway, VPN, peering connection or appliance.
 
-Switching resets connections that were open at that moment, so do it in a quiet period. "Roll back a route change" in the menu puts every table back exactly as it was (for example, back to the NAT gateway, as long as you have not deleted it).
+To switch a table with no subnets, or one that goes to a transit gateway, VPN, peering connection or appliance, name it: `make routes-apply D=deployments/<name> RT=rtb-...`. Public tables and fck-nat's own table are always refused.
+
+Switching resets connections that were open at that moment, so do it in a quiet period. "Roll back a route change" in the menu puts every table back as it was (for example, back to the NAT gateway, as long as you have not deleted it). The one exception is a route that was already a blackhole: it is removed, not restored.
 
 ## Testing
 
@@ -108,13 +116,20 @@ The test runs as part of `make` and from the menu. What it does:
 1. **Health checks**: the static ENI is attached to a running instance, source/destination checking is off, and the Elastic IP is on that instance (it waits up to 4 minutes for a freshly started instance).
 2. **Picks a private subnet** whose route table points at fck-nat, preferring fck-nat's own AZ.
 3. **Launches a throwaway Amazon Linux instance** with no public IP and no inbound rules. On boot it checks DNS, makes an HTTPS request, and asks `checkip.amazonaws.com` for its public IP. The answers are read from its console output, so no SSH, SSM or IAM role is needed.
-4. **Passes** if the public IP is your Elastic IP. The instance and its temporary security group are then deleted; as a safety net the instance also terminates itself after 20 minutes.
+4. **Passes** if DNS and HTTPS work and the public IP is your Elastic IP. The instance and its temporary security group are then deleted; as a safety net the instance also terminates itself after 20 minutes.
 
 Manual checks (Session Manager into a private instance, or into the fck-nat box) are in [docs/testing.md](docs/testing.md).
 
 ## Keeping a NAT gateway's IP
 
-If partners allow-list the NAT gateway's public IP, move that Elastic IP to fck-nat instead of releasing it: delete the NAT gateway from the menu but answer **no** to releasing its Elastic IP, set `existing_eip_allocation_id` to that IP's allocation ID in `deployment.hcl`, and choose "Deploy or update". Expect a short gap in egress while you do it.
+If partners allow-list the NAT gateway's public IP, move that Elastic IP to fck-nat instead of releasing it:
+
+1. Set up fck-nat and switch the routes as usual. It starts with an Elastic IP of its own.
+2. Delete the NAT gateway from the menu, but answer **no** to releasing its Elastic IP. Wait until AWS shows the gateway as deleted; the address cannot move before that.
+3. Set `existing_eip_allocation_id` in `deployment.hcl` to that IP's allocation ID and choose **Deploy or update**. This releases fck-nat's first Elastic IP. Decline the test for now.
+4. Replace the instance, because a running one does not pick up a new Elastic IP: choose **Change the instance size**, pick the size you already have, and say yes to replacing it. Then run the test.
+
+Private subnets have no internet access from step 3 until the replacement is up, so allow several minutes and do it in a quiet period.
 
 ## Removing fck-nat
 
@@ -126,7 +141,7 @@ Choose **Destroy fck-nat** in the menu (or run `make destroy D=deployments/<name
 
 ## For scripts and CI
 
-Everything `make` does is also a plain target. They take no input except a confirmation before changing route tables or infrastructure. `D` is the deployment folder.
+The main steps are also plain targets. `apply`, `destroy`, `routes-apply` and `routes-remove` ask for confirmation. `D` is the deployment folder.
 
 ```text
 make                          interactive set-up and menu
@@ -134,29 +149,46 @@ make help                     this list
 make discover REGION= [VPC=]  list VPCs, or a VPC's subnets and NAT gateways
 make new NAME=                create deployments/NAME from the example (then edit it)
 make check                    show the AWS identity in use
-make plan|apply|output|destroy D=deployments/NAME
+make init|plan|apply|output|destroy D=deployments/NAME
 make routes|routes-apply|routes-remove D=... [RT=rtb-a,rtb-b]
 make test D=...
-make fmt | make validate      formatting and offline checks
+make fmt | make validate      formatting and static checks (no AWS session needed)
 ```
 
-`make apply` asks whether to switch the routes and run the test when it finishes; without a terminal (CI) it prints the `aws ec2` commands and their undo instead. Plain Terragrunt works too: `cd deployments/<name> && terragrunt apply --backend-bootstrap`.
+`make apply` asks whether to switch the routes and run the test when it finishes.
+
+Without a terminal (CI) nobody can answer the prompts, so give the approval up front:
+
+```bash
+# Deploy. Prints the aws ec2 route commands and their undo; changes no routes.
+TF_CLI_ARGS_apply=-auto-approve make apply D=deployments/prod
+# Switch the routes, then test.
+scripts/routes.sh -d deployments/prod --apply --yes
+make test D=deployments/prod
+# Take fck-nat out of the route tables, then destroy it.
+scripts/routes.sh -d deployments/prod --remove --apply --yes
+TF_CLI_ARGS_destroy=-auto-approve make destroy D=deployments/prod
+```
+
+Plain Terragrunt works too: `cd deployments/<name> && terragrunt apply --backend-bootstrap`.
 
 ## Repository layout
 
 ```text
+Makefile                     `make` and the individual targets
 root.hcl                     shared Terragrunt config: S3 state, provider, after-apply hook
 deployments/<name>/          one folder per fck-nat, written by `make`
   deployment.hcl             its settings
   terragrunt.hcl             includes root.hcl; never edited
-  .fck-nat/                  route undo scripts (git-ignored)
+  .fck-nat/                  route undo scripts and cached outputs (git-ignored)
 deployments/example/         template for hand-made deployments
 modules/fck-nat/             Terraform: Elastic IP + the upstream fck-nat module
 scripts/fck-nat.sh           the interactive front end (`make`)
 scripts/routes.sh            shows / runs / undoes the route table changes
 scripts/test.sh              end-to-end egress test
 scripts/discover.sh          lists VPCs, subnets and NAT gateways
-docs/                        architecture, testing, operations
+scripts/lib.sh               helpers shared by the scripts
+docs/                        architecture, testing, operations, task list
 ```
 
 ## Further reading
@@ -165,3 +197,16 @@ docs/                        architecture, testing, operations
 - [docs/testing.md](docs/testing.md): automated and manual tests
 - [docs/operations.md](docs/operations.md): sizing and cost, permissions, multi-AZ, upgrades, monitoring, troubleshooting
 - [fck-nat documentation](https://fck-nat.dev/stable/)
+
+## Credits
+
+The hard part was done by other people:
+
+- **[fck-nat](https://github.com/AndrewGuenther/fck-nat)**, the NAT AMI and the service that runs on it, was created by [Andrew Guenther](https://github.com/AndrewGuenther) (MIT licence).
+- **[terraform-aws-fck-nat](https://github.com/RaJiska/terraform-aws-fck-nat)**, the official Terraform module this stack deploys, is maintained by [Doriann Corlouër (RaJiska)](https://github.com/RaJiska) (MIT licence).
+
+This repository adds the Terragrunt configuration, an Elastic IP, and the scripts for set-up, route switching, testing and clean-up. If fck-nat saves you money, consider supporting it through its GitHub page.
+
+## Licence
+
+[MIT](LICENSE). fck-nat and the Terraform module are separate projects with their own MIT licences.

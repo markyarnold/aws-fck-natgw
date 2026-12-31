@@ -35,14 +35,15 @@ data "aws_eip" "existing" {
   id = var.existing_eip_allocation_id
 }
 
-# Upstream fck-nat module, maintained by the fck-nat author.
+# Official fck-nat Terraform module, maintained by Doriann Corlouer (RaJiska).
+# fck-nat itself is by Andrew Guenther: https://github.com/AndrewGuenther/fck-nat
 # https://registry.terraform.io/modules/RaJiska/fck-nat/aws
 #
 # It creates: a static private ENI (source/dest check off) that the route
 # tables point at, a security group allowing all traffic from the VPC CIDRs,
 # an IAM role/instance profile, a launch template using the latest fck-nat
 # AMI, and (ha_mode) a one-instance Auto Scaling group. On boot the fck-nat
-# service attaches the static ENI and associates the Elastic IP.
+# service associates the Elastic IP and attaches the static ENI.
 #
 # Route tables are deliberately NOT managed here: scripts/routes.sh prints
 # (or runs) the exact commands, so cut-over from a NAT gateway stays a

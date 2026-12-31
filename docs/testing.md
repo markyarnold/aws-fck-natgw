@@ -1,12 +1,12 @@
 # Testing
 
-## 1. Offline checks (no AWS needed)
+## 1. Static checks (no AWS session needed)
 
 ```bash
 make validate
 ```
 
-Checks formatting of the Terraform and HCL files, runs `terraform validate` on the module and syntax-checks the scripts (and runs `shellcheck` if you have it).
+Checks formatting of the Terraform and HCL files, runs `terraform validate` on the module and syntax-checks the scripts (and runs `shellcheck` if you have it). It needs the `terraform` binary, and internet access the first time to download the module and providers. It also checks your own deployment folders; `make fmt` fixes any formatting it complains about.
 
 ## 2. Plan
 
@@ -35,7 +35,7 @@ What it does:
 | Throwaway instance | Launches Amazon Linux 2023 (`t3.micro`) with **no public IP** and a temporary security group with **no inbound rules** |
 | On the instance | DNS lookup; HTTPS request to `aws.amazon.com`; public IP from `https://checkip.amazonaws.com` |
 | Result | Read from the instance's console output (`ec2:GetConsoleOutput`), so no SSH key, Session Manager or IAM role is involved |
-| Pass | The public IP the internet sees equals the deployment's Elastic IP |
+| Pass | DNS and HTTPS work, and the public IP the internet sees equals the deployment's Elastic IP |
 
 Cleanup: the instance is terminated and the security group deleted when the script exits, including on Ctrl-C or failure. The instance also shuts itself down (and so terminates) after 20 minutes in case the script is killed. `--keep` leaves it running for debugging.
 
@@ -91,8 +91,8 @@ aws ssm start-session --region eu-west-2 --target i-0nat
 
 # On the instance
 cat /etc/fck-nat.conf                 # eni_id and eip_id should be set
-sudo systemctl status fck-nat         # active (exited) is normal
-sudo journalctl -u fck-nat --no-pager # ENI attach / EIP associate messages
+sudo systemctl status fck-nat         # inactive (dead), status=0/SUCCESS is normal: it runs once at boot
+sudo journalctl -u fck-nat --no-pager # EIP associate / ENI attach messages, then "Done!"
 ip -br addr                           # two interfaces: public and the static ENI
 sudo iptables -t nat -S POSTROUTING   # MASQUERADE rule
 sysctl net.ipv4.ip_forward            # = 1
@@ -105,7 +105,7 @@ Proves self-healing: terminate the instance and watch the Auto Scaling group rep
 
 ```bash
 aws ec2 terminate-instances --region eu-west-2 --instance-ids i-0nat
-# then run `make` and choose Test (it waits for the replacement to come up)
+# then run `make` and choose Test (it waits up to 4 minutes for the replacement; run it again if that is not enough)
 ```
 
-The new instance has a different ID but the same ENI and Elastic IP, and no route table changes are needed. Expect egress to be down for the 1-3 minutes in between.
+The new instance has a different ID but the same ENI and Elastic IP, and no route table changes are needed. Expect egress to be down for a few minutes in between.

@@ -2,7 +2,7 @@
 
 ## What a NAT does here
 
-Instances in private subnets have no public IP. To reach the internet (package updates, third-party APIs, AWS public endpoints) their traffic must be translated to a public address. AWS's managed answer is the NAT Gateway, billed per hour **and** per GB processed. fck-nat does the same with an ordinary EC2 instance running Amazon Linux 2023 with `iptables` masquerading, kernel tuning and a small service that attaches network interfaces and the Elastic IP at boot.
+Instances in private subnets have no public IP. To reach the internet (package updates, third-party APIs, AWS public endpoints) their traffic must be translated to a public address. AWS's managed answer is the NAT Gateway, billed per hour **and** per GB processed. fck-nat does the same with an ordinary EC2 instance running Amazon Linux 2023 and a small service that, at boot, associates the Elastic IP, attaches the network interface, turns on IP forwarding and sets up `iptables` masquerading.
 
 ## Resources created per deployment
 
@@ -13,10 +13,10 @@ Instances in private subnets have no public IP. To reach the internet (package u
 | Security group | same | Ingress: all traffic from the VPC's CIDR blocks. Egress: everything. |
 | IAM role, policy, instance profile | same | Lets the instance attach the static ENI and associate the Elastic IP (scoped by `Name` tag and allocation ID), and connect to Session Manager |
 | Launch template | same | Latest fck-nat AMI for the instance's architecture, encrypted gp3 root volume, IMDSv2 required, user data writing `/etc/fck-nat.conf` |
-| Auto Scaling group | same | Exactly one instance (`min = max = desired = 1`) in the public subnet |
-| S3 bucket (shared) | `fck-nat-tfstate-<account>-<region>` | Terraform state with native S3 locking. Created once per account and region by Terragrunt; versioned and encrypted. |
+| Auto Scaling group | same | Exactly one instance (`min = max = desired = 1`) in the public subnet. With `ha_mode = false` it is a plain EC2 instance instead, which nothing replaces if it fails. |
+| S3 bucket (shared) | `fck-nat-tfstate-<account>-<region>` | Terraform state with native S3 locking. Created once per account and region by Terragrunt; versioned, encrypted, TLS-only and with public access blocked. |
 
-The infrastructure comes from the upstream module [`RaJiska/fck-nat/aws`](https://registry.terraform.io/modules/RaJiska/fck-nat/aws), maintained by the fck-nat author and pinned to 1.6.1. [`modules/fck-nat`](../modules/fck-nat) wraps it to add the Elastic IP, an account-safe default name, a VPC/subnet consistency check and the outputs the scripts use.
+The infrastructure comes from the upstream module [`RaJiska/fck-nat/aws`](https://registry.terraform.io/modules/RaJiska/fck-nat/aws), the official Terraform module for fck-nat, pinned to 1.6.1. It is maintained by Doriann Corlouër (RaJiska); fck-nat itself is by Andrew Guenther. [`modules/fck-nat`](../modules/fck-nat) wraps it to add the Elastic IP, an account-safe default name, a VPC/subnet consistency check and the outputs the scripts use.
 
 ## Boot sequence
 
@@ -26,8 +26,8 @@ The infrastructure comes from the upstream module [`RaJiska/fck-nat/aws`](https:
    eni_id=eni-...        # the static ENI
    eip_id=eipalloc-...   # the Elastic IP
    ```
-   and restarts the `fck-nat` service.
-3. The service attaches the static ENI as a second interface, associates the Elastic IP with the public interface (replacing the auto-assigned IP), and sets up masquerading from the static ENI out through the public interface.
+   (plus two CloudWatch agent settings, empty unless you turn the agent on) and restarts the `fck-nat` service.
+3. The service associates the Elastic IP with the public interface (replacing the auto-assigned IP), attaches the static ENI as a second interface, and sets up masquerading out through the public interface.
 4. Traffic from private subnets follows `0.0.0.0/0` to the static ENI, is translated, and leaves from the Elastic IP through the internet gateway.
 
 ## Failure and replacement
@@ -36,9 +36,9 @@ If the instance fails its EC2 status check, is terminated, or its AZ capacity is
 
 - route tables never change,
 - the public source IP never changes,
-- the outage is the time to detect and boot a replacement: typically 1-3 minutes. Open connections are reset.
+- the outage is the time to detect the failure and boot a replacement. Allow a few minutes; the [fck-nat docs](https://fck-nat.dev/stable/limitations/) say about 5. A failed status check takes longer than a terminated instance, because AWS waits a few minutes before giving up on it. Open connections are reset.
 
-The fck-nat docs are explicit that this "high-availability mode" is self-healing, not zero-downtime. If you need no single point of failure, see [multi-AZ](operations.md#multi-az).
+So what fck-nat calls "high-availability mode" is self-healing, not zero-downtime. If you need no single point of failure, see [multi-AZ](operations.md#multi-az).
 
 ## Why routes are not managed by Terraform
 
@@ -52,11 +52,11 @@ The upstream module can write the routes itself (`update_route_tables`). This st
 
 ## Account and region handling
 
-Nothing account-specific is stored in the repo:
+No credentials or account IDs are stored in the repo. The only account-specific values are the VPC and subnet IDs (and an Elastic IP allocation ID, if you supply one) in the deployment folders you create.
 
 - Credentials and account: whatever AWS session is active when you run `make` or `terragrunt`.
 - State bucket: `fck-nat-tfstate-<account id>-<region>`, worked out from that session. Override with `FCKNAT_STATE_BUCKET=...` if your organisation has a naming policy.
 - State key: `<deployment folder name>/terraform.tfstate`, so deployment folder names must be unique within an account and region.
 - Region: `aws_region` in each `deployment.hcl`.
 
-All resources carry `Project = fck-nat`, `Deployment = <folder>`, `ManagedBy = terragrunt` and any `tags` from `deployment.hcl`.
+Resources carry `Project = fck-nat`, `Deployment = <folder>`, `ManagedBy = terragrunt` and any `tags` from `deployment.hcl`. There are two exceptions: the Auto Scaling group gets only your own `tags` (the AWS provider does not apply default tags to it), and the state bucket gets none of them.

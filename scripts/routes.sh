@@ -13,7 +13,7 @@ Usage: scripts/routes.sh [options]
 Finds the private route tables in the fck-nat VPC and prints the exact
 'aws ec2 create-route' / 'replace-route' commands to send 0.0.0.0/0 to the
 fck-nat ENI, followed by the commands that undo them. Changes nothing unless
---apply is given.
+--apply is given, or you say yes to --ask.
 
 Options:
   -d, --deployment DIR     Deployment folder (default: deployments/example)

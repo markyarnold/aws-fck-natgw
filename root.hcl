@@ -66,8 +66,9 @@ generate "provider" {
 terraform {
   source = "${get_parent_terragrunt_dir()}/modules//fck-nat"
 
-  # After every successful apply, print the exact AWS CLI commands that point
-  # the VPC's private route tables at fck-nat. Nothing is changed by the hook.
+  # After every successful apply, offer to point the VPC's private route tables
+  # at fck-nat. Changes nothing unless you say yes; without a terminal it only
+  # prints the AWS CLI commands. The interactive `make` skips it and asks itself.
   after_hook "print_route_commands" {
     commands     = ["apply"]
     execute      = ["${get_parent_terragrunt_dir()}/scripts/routes.sh", "--from-hook", "--ask"]
