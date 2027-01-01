@@ -69,9 +69,9 @@ That's it. It asks a few questions; where there is a sensible answer it is shown
 3. **Size**: `t3.micro` by default; `t4g.nano` is cheapest.
 4. **Name**: for the deployment folder, suggested from the VPC's name and the AZ (for example `main-vpc-a`).
 5. **Deploy**: OpenTofu shows what it will create and asks you to type `yes` (about 2 minutes). If it fails, `make` says why it most likely failed and offers to wait and try again.
-6. **Switch the routes**: lists, in plain words, which private route tables will move from the NAT gateway to fck-nat, and asks. An undo script is saved before anything changes.
+6. **Switch the routes**: lists, in plain words, which private route tables will move from the NAT gateway to fck-nat, shows how your outbound IP will change and asks whether anything allow-lists the old one, then asks before switching. An undo script is saved before anything changes.
 7. **Test**: launches a throwaway instance in a private subnet and checks the internet sees it as your Elastic IP (about 3 minutes, under one cent).
-8. **Clean up**: if a NAT gateway is no longer used by any route table, offers to delete it (and, separately, release its Elastic IP). That is where the saving starts.
+8. **Clean up**: if a NAT gateway is no longer used by any route table, offers to delete it, then either [moves its IP to fck-nat](#keeping-a-nat-gateways-ip) or offers to release it. That is where the saving starts.
 
 Run `make` again at any time for the menu:
 
@@ -87,7 +87,7 @@ What would you like to do?
    1) Deploy or update
    2) Check routes / switch private subnets to fck-nat
    3) Test internet access through fck-nat
-   4) Delete NAT gateways that are no longer used
+   4) Delete unused NAT gateways, or move their IP to fck-nat
    5) Roll back a route change
    6) Change the instance size
    7) Destroy fck-nat
@@ -122,14 +122,19 @@ Manual checks (Session Manager into a private instance, or into the fck-nat box)
 
 ## Keeping a NAT gateway's IP
 
-If partners allow-list the NAT gateway's public IP, move that Elastic IP to fck-nat instead of releasing it:
+fck-nat starts with a new Elastic IP, so switching the routes changes the address the outside world sees. If a firewall, partner or API only accepts the old one, it will refuse your traffic. `make` shows both addresses before the switch and asks whether anything allow-lists the old one. If you say yes (or are not sure, and just press Enter), then after the test it:
 
-1. Set up fck-nat and switch the routes as usual. It starts with an Elastic IP of its own.
-2. Delete the NAT gateway from the menu, but answer **no** to releasing its Elastic IP. Wait until AWS shows the gateway as deleted; the address cannot move before that.
-3. Set `existing_eip_allocation_id` in `deployment.hcl` to that IP's allocation ID and choose **Deploy or update**. This releases fck-nat's first Elastic IP. Decline the test for now.
-4. Replace the instance, because a running one does not pick up a new Elastic IP: choose **Change the instance size**, pick the size you already have, and say yes to replacing it. Then run the test.
+1. deletes the NAT gateway (it asks first) and waits for AWS to free the address,
+2. puts that address on the running fck-nat instance, with no restart,
+3. saves it as `existing_eip_allocation_id` in `deployment.hcl` and applies it, so a replacement instance comes back on it. This releases fck-nat's temporary address.
 
-Private subnets have no internet access from step 3 until the replacement is up, so allow several minutes and do it in a quiet period.
+Between the switch and step 2, traffic leaves from the temporary address: about 5 minutes if you test and delete straight away. AWS does not free the old address until the NAT gateway has gone, so this gap cannot be avoided. Do it at a quiet time.
+
+If it is interrupted, or you said no to deleting the NAT gateway, choose **Delete unused NAT gateways, or move their IP to fck-nat** in the menu to carry on. Do not release the old address in the AWS console: you cannot count on getting it back.
+
+One fck-nat has one public IP. If you are replacing several NAT gateways, it can keep one of their addresses; to keep one per AZ, run [one fck-nat per AZ](docs/operations.md#multi-az).
+
+Without `make`, do the same by hand: once the NAT gateway is deleted, associate its Elastic IP with the fck-nat instance's first network interface (allowing reassociation), and only then set `existing_eip_allocation_id` and apply. Applying first releases the address in use and cuts the private subnets off until the instance is replaced.
 
 ## Removing fck-nat
 

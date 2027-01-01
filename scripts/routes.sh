@@ -98,6 +98,8 @@ UNDO_CMDS=""     # commands that reverse them
 SKIPPED=""       # human-readable notes
 NOOP=""          # already correct
 CROSS_AZ=""
+OLD_NATS=""      # NAT gateways the switched tables use today
+KEEP=""          # the old public IP to keep, if any
 
 add_cmd()  { ADD_CMDS="${ADD_CMDS}# $1"$'\n'"$2"$'\n\n'; }
 add_undo() { UNDO_CMDS="${UNDO_CMDS}# $1"$'\n'"$2"$'\n\n'; }
@@ -146,6 +148,7 @@ while IFS=$'\t' read -r rtb cat tgt main subs azs name; do
     replace)
       add_cmd "$label (currently -> $tgt)" "aws ec2 replace-route --region $REGION --route-table-id $rtb --destination-cidr-block 0.0.0.0/0 --network-interface-id $ENI_ID"
       change "$label: $tgt -> fck-nat"
+      case "$tgt" in nat-*) OLD_NATS="${OLD_NATS} $tgt" ;; esac
       add_undo "$label (back to $tgt)" "aws ec2 replace-route --region $REGION --route-table-id $rtb --destination-cidr-block 0.0.0.0/0 $(target_flag "$tgt") $tgt" ;;
     blackhole)
       add_cmd "$label (currently -> $tgt, which no longer exists)" "aws ec2 replace-route --region $REGION --route-table-id $rtb --destination-cidr-block 0.0.0.0/0 --network-interface-id $ENI_ID"
@@ -218,6 +221,34 @@ if [ -n "$CROSS_AZ" ] && [ "$MODE" = "add" ]; then
   echo
 fi
 
+# The switch changes the address the outside world sees: say so beforehand.
+if [ -n "$OLD_NATS" ]; then
+  # shellcheck disable=SC2046,SC2086 # NAT gateway IDs never contain spaces
+  old_ips="$(nat_public_ips "$REGION" $(printf '%s\n' $OLD_NATS | sort -u) 2>/dev/null)" || old_ips=""
+  heading "Your outbound IP will change"
+  if [ -n "$old_ips" ]; then
+    while IFS=$'\t' read -r _ ip nat; do printf '  Now:    %s  (%s)\n' "$ip" "$nat"; done <<<"$old_ips"
+  else
+    echo "  Now:    could not be read from the NAT gateway"
+  fi
+  printf '  After:  %s  (fck-nat)\n' "${EIP:-unknown}"
+  echo "  Anything that only accepts the old address will refuse traffic from the new one."
+  if [ "$ASK" = "1" ] && [ "$APPLY" != "1" ]; then
+    # With an Elastic IP of your own in deployment.hcl, that choice is made.
+    if [ -n "$old_ips" ] && [ "$(out eip_managed_here)" != "false" ]; then
+      echo
+      KEEP="$(ask_keep_ip "$old_ips")" || { echo "Nothing changed. Run 'make' again whenever you are ready."; exit 0; }
+      if [ "$KEEP" != "none" ]; then
+        echo "  fck-nat can take over ${KEEP#* } once its NAT gateway is deleted. Until then traffic leaves"
+        echo "  from $EIP: about 5 minutes if you test and delete straight away. Do it at a quiet time."
+      fi
+    fi
+  else
+    echo "  To keep it, see README.md#keeping-a-nat-gateways-ip"
+  fi
+  echo
+fi
+
 if [ "$ASK" = "1" ] && [ "$APPLY" != "1" ]; then
   plural="route table"; [ "$CHANGE_COUNT" = "1" ] || plural="route tables"
   if [ "$MODE" = "remove" ]; then
@@ -248,6 +279,7 @@ if [ "$YES" != "1" ]; then
   confirm "Run the commands above in $REGION?" || die "Cancelled. Nothing changed."
 fi
 
+[ -z "$KEEP" ] || save_keep_ip "$DEPLOYMENT" "$KEEP"
 state_dir="$DEPLOYMENT/.fck-nat"
 mkdir -p "$state_dir"
 undo_file="$state_dir/undo-routes-$(date +%Y%m%d-%H%M%S).sh"
@@ -302,6 +334,9 @@ if [ "$ASK" = "1" ] && [ "$FROM_HOOK" = "1" ]; then
     "$REPO_ROOT/scripts/test.sh" -d "$DEPLOYMENT" --outputs-file "$outputs_tmp" || true
     rm -f "$outputs_tmp"
   fi
+  case "$KEEP" in
+    eipalloc-*) warn "Traffic leaves from $EIP for now. To move ${KEEP#* } to fck-nat, run 'make', pick $(basename "$DEPLOYMENT") and choose 'Delete unused NAT gateways, or move their IP to fck-nat'." ;;
+  esac
 else
   [ "$ASK" = "1" ] || echo "Check egress with: make test D=${DEPLOYMENT#"$REPO_ROOT"/}"
 fi

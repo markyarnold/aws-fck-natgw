@@ -312,11 +312,26 @@ deploy() {
   load_deployment "$name" || return 0
   info "${C_GREEN}fck-nat is deployed.${C_RESET} Public IP for all outbound traffic: ${EIP}"
   routes_flow "$name" || return 0
+  finish_switch "$name"
+}
+
+# After the routes are switched: test, then offer to delete the old NAT gateway.
+finish_switch() {
   [ "$(routed_count)" -gt 0 ] || return 0
   if confirm_yes "Test it now? (launches a t3.micro for ~3 minutes, under \$0.01)"; then
-    "$REPO_ROOT/scripts/test.sh" -d "$DIR" --outputs-file "$OUT_FILE" || return 0
-    nat_cleanup "$name"
+    run_test || return 0
+  else
+    # Without a test, only carry on if the old IP still has to move.
+    read_keep_ip
+    [ -n "$KEEP_ALLOC" ] || return 0
   fi
+  nat_cleanup "$1"
+}
+
+run_test() {
+  "$REPO_ROOT/scripts/test.sh" -d "$DIR" --outputs-file "$OUT_FILE" && return 0
+  warn_temporary_ip
+  return 1
 }
 
 routes_flow() {
@@ -324,32 +339,172 @@ routes_flow() {
   "$REPO_ROOT/scripts/routes.sh" -d "$DIR" --outputs-file "$OUT_FILE" --ask || return 1
 }
 
+routes_menu() {
+  routes_flow "$1" || return 0
+  read_keep_ip
+  [ -z "$KEEP_ALLOC" ] || finish_switch "$1"
+}
+
 test_flow() {
   load_deployment "$1" || return 0
-  "$REPO_ROOT/scripts/test.sh" -d "$DIR" --outputs-file "$OUT_FILE" || return 0
+  run_test || return 0
   nat_cleanup "$1"
 }
 
-# Offers to delete NAT gateways in the VPC that no route table uses any more.
+# ---- Moving the old NAT gateway's IP to fck-nat ----------------------------
+
+# Sets KEEP_ALLOC and KEEP_IP to the address that still has to move, if any.
+read_keep_ip() {
+  local file="$DIR/.fck-nat/keep-ip"
+  KEEP_ALLOC=""; KEEP_IP=""
+  [ -f "$file" ] || return 0
+  read -r KEEP_ALLOC KEEP_IP <"$file" || true
+  if [ "$KEEP_ALLOC" = "$(out eip_allocation_id)" ]; then rm -f "$file"; KEEP_ALLOC=""; fi
+  case "$KEEP_ALLOC" in eipalloc-*) ;; *) KEEP_ALLOC="" ;; esac
+}
+
+warn_temporary_ip() {
+  read_keep_ip
+  [ -n "$KEEP_ALLOC" ] || return 0
+  warn "Traffic leaves from $EIP, not $KEEP_IP. Choose 'Delete unused NAT gateways, or move their IP to fck-nat' to finish the move, or 'Roll back a route change' to go back to the NAT gateway if it still exists."
+}
+
+# set_eip_setting <file> <allocation id> <ip>
+set_eip_setting() {
+  local tmp anchor=instance_type
+  if [ -n "$(hcl_value "$1" existing_eip_allocation_id)" ]; then
+    set_hcl_value "$1" existing_eip_allocation_id "$2"
+  else
+    [ -n "$(hcl_value "$1" "$anchor")" ] || anchor=public_subnet_id
+    tmp="$(mktemp)"
+    awk -v anchor="$anchor" -v alloc="$2" -v ip="$3" '
+      /^[[:space:]]*#[[:space:]]*existing_eip_allocation_id[[:space:]]*=/ { next }
+      { print }
+      !added && $0 ~ ("^[[:space:]]*" anchor "[[:space:]]*=") {
+        printf "\n  # %s, kept from the old NAT gateway: something allow-lists it.\n", ip
+        printf "  existing_eip_allocation_id = \"%s\"\n", alloc
+        added = 1
+      }' "$1" >"$tmp"
+    cat "$tmp" >"$1"
+    rm -f "$tmp"
+  fi
+  (cd "$(dirname "$1")" && terragrunt hcl fmt >/dev/null 2>&1) || true
+  [ "$(hcl_value "$1" existing_eip_allocation_id)" = "$2" ]
+}
+
+# Puts KEEP_ALLOC on the running instance, then makes it permanent. Only takes
+# an address that is free (or already there), never one in use elsewhere.
+move_ip() {
+  local inst addr on eni err temp="$EIP" f="$DIR/deployment.hcl"
+  inst="$(aws ec2 describe-network-interfaces --region "$REGION" --network-interface-ids "$ENI_ID" --output json \
+    | jq -r '.NetworkInterfaces[0].Attachment.InstanceId // empty')" || inst=""
+  if [ -z "$inst" ]; then
+    warn "fck-nat has no running instance to give $KEEP_IP to yet. Try again in a few minutes."
+    return 1
+  fi
+  if ! addr="$(aws ec2 describe-addresses --region "$REGION" --allocation-ids "$KEEP_ALLOC" --output json 2>&1)"; then
+    case "$addr" in
+      *NotFound*)
+        rm -f "$DIR/.fck-nat/keep-ip"
+        warn "$KEEP_IP is no longer in this account (it has been released), so it cannot move to fck-nat. Traffic stays on $EIP." ;;
+      *) warn "Could not look up $KEEP_IP. AWS said: $addr" ;;
+    esac
+    return 1
+  fi
+  on="$(jq -r '.Addresses[0] | .InstanceId // .NetworkInterfaceId // .AssociationId // empty' <<<"$addr")"
+  if [ -n "$on" ] && [ "$on" != "$inst" ]; then
+    warn "$KEEP_IP is still attached to $on. Nothing changed. If its NAT gateway is still being deleted, try again in a minute."
+    return 1
+  fi
+  if [ -z "$on" ]; then
+    # fck-nat's public address belongs on the instance's first interface.
+    eni="$(aws ec2 describe-instances --region "$REGION" --instance-ids "$inst" --output json \
+      | jq -r '.Reservations[0].Instances[0].NetworkInterfaces[] | select(.Attachment.DeviceIndex == 0) | .NetworkInterfaceId')" || eni=""
+    if ! err="$(aws ec2 associate-address --region "$REGION" --allocation-id "$KEEP_ALLOC" \
+      --network-interface-id "$eni" --allow-reassociation --output text 2>&1 >/dev/null)"; then
+      warn "Could not move $KEEP_IP to fck-nat. AWS said: $err"
+      warn_temporary_ip
+      return 1
+    fi
+  fi
+  info "${C_GREEN}Outbound traffic now leaves from $KEEP_IP.${C_RESET}"
+
+  heading "Making $KEEP_IP permanent"
+  if ! set_eip_setting "$f" "$KEEP_ALLOC" "$KEEP_IP"; then
+    warn "Could not save it. Add this line to $(rel "$f") yourself, then choose 'Deploy or update': existing_eip_allocation_id = \"$KEEP_ALLOC\""
+    return 1
+  fi
+  echo "  So that a replacement instance comes back on it too. OpenTofu lists the changes, which"
+  echo "  release the temporary $temp, then asks you to type 'yes'."
+  echo
+  if ! (cd "$DIR" && FCKNAT_SKIP_ROUTES_HOOK=1 terragrunt apply); then
+    warn "$KEEP_IP is in use but not permanent yet: a replacement instance would go back to $temp. Choose 'Delete unused NAT gateways, or move their IP to fck-nat' to finish."
+    return 1
+  fi
+  rm -f "$DIR/.fck-nat/keep-ip"
+  load_deployment "$(basename "$DIR")" || return 0
+  info "${C_GREEN}Done.${C_RESET} fck-nat keeps $KEEP_IP, also when its instance is replaced."
+  if confirm_yes "Test again, now from $KEEP_IP? (a t3.micro for ~3 minutes, under \$0.01)"; then
+    "$REPO_ROOT/scripts/test.sh" -d "$DIR" --outputs-file "$OUT_FILE" || true
+  fi
+}
+
+# Offers to delete NAT gateways in the VPC that no route table uses any more,
+# and moves the old public IP to fck-nat if something allow-lists it.
 nat_cleanup() {
-  local rts nats unused nat subnet ip alloc found=0
+  local rts nats unused nat subnet ip alloc allocs old_ips keep found=0
   [ -n "${OUT_FILE:-}" ] && [ "$DIR" = "$DEPLOY_ROOT/$1" ] || load_deployment "$1" || return 0
   rts="$(aws ec2 describe-route-tables --region "$REGION" --filters "Name=vpc-id,Values=$VPC_ID" --output json)"
   nats="$(aws ec2 describe-nat-gateways --region "$REGION" --filter "Name=vpc-id,Values=$VPC_ID" "Name=state,Values=available" --output json)"
   unused="$(jq -r --argjson rts "$rts" '
     [$rts.RouteTables[].Routes[]? | .NatGatewayId // empty] as $used
     | .NatGateways[] | select(.NatGatewayId as $n | $used | index($n) | not)
-    | [.NatGatewayId, .SubnetId, (.NatGatewayAddresses[0].PublicIp // "-"), (.NatGatewayAddresses[0].AllocationId // "-")] | @tsv' <<<"$nats")"
-  while IFS=$'\t' read -r nat subnet ip alloc; do
+    | [.NatGatewayId, .SubnetId, (.NatGatewayAddresses[0].PublicIp // "-"), (.NatGatewayAddresses[0].AllocationId // "-"),
+       ([.NatGatewayAddresses[]?.AllocationId // empty] | join(",") | if . == "" then "-" else . end)] | @tsv' <<<"$nats")"
+
+  # A move that was interrupted: its NAT gateway has gone but the IP is not here.
+  read_keep_ip
+  if [ -n "$KEEP_ALLOC" ] && ! jq -e --arg a "$KEEP_ALLOC" 'any(.NatGateways[].NatGatewayAddresses[]?; .AllocationId == $a)' <<<"$nats" >/dev/null; then
+    heading "$KEEP_IP still has to move from the old NAT gateway to fck-nat"
+    if confirm "Move $KEEP_IP to fck-nat now?"; then move_ip || true; fi
+  fi
+
+  # Routes switched earlier or by hand: nobody has asked about the old IP yet.
+  if [ -n "$unused" ] && [ ! -f "$DIR/.fck-nat/keep-ip" ] && [ "$(out eip_managed_here)" != "false" ]; then
+    # shellcheck disable=SC2046 # NAT gateway IDs never contain spaces
+    old_ips="$(nat_public_ips "$REGION" $(cut -f1 <<<"$unused"))" || old_ips=""
+    if [ -n "$old_ips" ]; then
+      echo
+      keep="$(ask_keep_ip "$old_ips")" || return 0
+      save_keep_ip "$DIR" "$keep"
+    fi
+  fi
+
+  # Read on descriptor 3: the prompts and OpenTofu need the terminal on 0.
+  while IFS=$'\t' read -r nat subnet ip alloc allocs <&3; do
     [ -n "$nat" ] || continue
+    read_keep_ip
+    keep=0
+    if [ -n "$KEEP_ALLOC" ]; then case ",$allocs," in *",$KEEP_ALLOC,"*) keep=1 ;; esac; fi
     found=1
     heading "NAT gateway $nat is no longer used"
     printf '  No route table points at it. It still costs ~%s/month plus %s/GB.\n' "\$33" "\$0.045"
     printf '  Deleting it means route roll-back scripts that point back at it stop working.\n'
-    confirm "Delete $nat now?" || continue
+    [ "$keep" = "0" ] || printf '  Once it has gone, its IP %s moves to fck-nat. Until then traffic leaves from %s.\n' "$KEEP_IP" "$EIP"
+    if ! confirm "Delete $nat now?"; then
+      [ "$keep" = "0" ] || warn_temporary_ip
+      continue
+    fi
     aws ec2 delete-nat-gateway --region "$REGION" --nat-gateway-id "$nat" --output text >/dev/null
     info "Deleting $nat (takes about a minute)"
-    if [ "$alloc" != "-" ]; then
+    if [ "$keep" = "1" ]; then
+      if aws ec2 wait nat-gateway-deleted --region "$REGION" --nat-gateway-ids "$nat"; then
+        move_ip || true
+      else
+        warn "$nat is still being deleted, so $KEEP_IP is not free yet."
+        warn_temporary_ip
+      fi
+    elif [ "$alloc" != "-" ]; then
       printf '  Its Elastic IP %s stays allocated afterwards (~%s/month).\n' "$ip" "\$3.65"
       printf '  Release it only if nothing (partners, firewalls) allow-lists %s.\n' "$ip"
       if confirm "Release $ip once $nat has gone?"; then
@@ -361,7 +516,8 @@ nat_cleanup() {
         fi
       fi
     fi
-  done <<<"$unused"
+  done 3<<<"$unused"
+  if [ "$(cat "$DIR/.fck-nat/keep-ip" 2>/dev/null)" = "none" ]; then rm -f "$DIR/.fck-nat/keep-ip"; fi
   [ "$found" = "1" ] || info "No unused NAT gateways in $VPC_ID."
 }
 
@@ -490,7 +646,7 @@ destroy_flow() {
     warn "The destroy did not finish (see above). Choose 'Destroy fck-nat' again to retry; it carries on from where it stopped."
     return 0
   fi
-  rm -f "$DEPLOY_ROOT/$name/.fck-nat/outputs.json"
+  rm -f "$DEPLOY_ROOT/$name/.fck-nat/outputs.json" "$DEPLOY_ROOT/$name/.fck-nat/keep-ip"
   info "${C_GREEN}fck-nat in $name is destroyed.${C_RESET} The shared state bucket is kept for other deployments."
 
   # 3. The folder holds the settings (to deploy again) and the roll-back scripts.
@@ -510,14 +666,14 @@ manage_menu() {
       "Deploy or update" \
       "Check routes / switch private subnets to fck-nat" \
       "Test internet access through fck-nat" \
-      "Delete NAT gateways that are no longer used" \
+      "Delete unused NAT gateways, or move their IP to fck-nat" \
       "Roll back a route change" \
       "Change the instance size" \
       "Destroy fck-nat" \
       "Back")" || return 0
     case "$i" in
       1) deploy "$name" ;;
-      2) routes_flow "$name" || true ;;
+      2) routes_menu "$name" ;;
       3) test_flow "$name" ;;
       4) nat_cleanup "$name" ;;
       5) rollback_flow "$name" ;;

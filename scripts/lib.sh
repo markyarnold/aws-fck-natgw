@@ -44,7 +44,7 @@ load_outputs() {
 
 # Reads one output value from the JSON held in $OUTPUTS.
 out() {
-  printf '%s' "$OUTPUTS" | jq -r --arg k "$1" '.[$k].value // empty'
+  printf '%s' "$OUTPUTS" | jq -r --arg k "$1" '.[$k].value | if . == null then empty else . end'
 }
 
 # Classifies every route table in a VPC, one TSV line per table:
@@ -175,6 +175,49 @@ choose() {
     esac
     printf 'Type a number from 1 to %d (q to quit).\n' "$n" >/dev/tty
   done
+}
+
+# ---- Keeping the old NAT gateway's public IP -------------------------------
+# Whether something allow-lists the old address is remembered in
+# <deployment>/.fck-nat/keep-ip ("<allocation id> <ip>", or "none") until make
+# has moved it to fck-nat.
+
+# nat_public_ips <region> <nat gateway id>...: "<allocation id> <ip> <nat id>"
+# (tab separated) for each public address of those NAT gateways.
+nat_public_ips() {
+  local region="$1"
+  shift
+  aws ec2 describe-nat-gateways --region "$region" --nat-gateway-ids "$@" --output json | jq -r '
+    .NatGateways[] | .NatGatewayId as $nat
+    | .NatGatewayAddresses[]? | select(.PublicIp and .AllocationId)
+    | [.AllocationId, .PublicIp, $nat] | @tsv'
+}
+
+# ask_keep_ip <lines from nat_public_ips>: prints "<allocation id> <ip>" for
+# the address to keep, or "none". Returns 1 if the user types q.
+ask_keep_ip() {
+  local alloc ip nat i keep=() labels=()
+  while IFS=$'\t' read -r alloc ip nat; do
+    [ -n "$alloc" ] || continue
+    keep+=("$alloc $ip")
+    labels+=("$ip  ($nat)")
+  done <<<"$1"
+  if [ "${#keep[@]}" -eq 1 ]; then
+    if confirm_yes "Does anything allow-list ${keep[0]#* } (firewalls, partners, APIs)? If unsure, say yes."; then
+      echo "${keep[0]}"
+    else
+      echo none
+    fi
+    return 0
+  fi
+  i="$(choose "Does anything (firewalls, partners, APIs) allow-list one of these? fck-nat has one public IP, so it can keep one." "" \
+    "${labels[@]}" "None of them")" || return 1
+  if [ "$i" -le "${#keep[@]}" ]; then echo "${keep[$((i - 1))]}"; else echo none; fi
+}
+
+save_keep_ip() { # <deployment dir> <answer from ask_keep_ip>
+  mkdir -p "$1/.fck-nat"
+  printf '%s\n' "$2" >"$1/.fck-nat/keep-ip"
 }
 
 # Reads a quoted string setting from a deployment.hcl: hcl_value <file> <key>
